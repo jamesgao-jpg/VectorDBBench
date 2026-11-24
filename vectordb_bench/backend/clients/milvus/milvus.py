@@ -560,9 +560,9 @@ class Milvus(VectorDB):
             self.client.release_collection(self.collection_name, timeout=E2E_LOAD_TIMEOUT_SECONDS)
             self._wait_collection_state(LoadState.NotLoad, deadline)
         with stage("collection_load", reload_id=reload_id):
-            deadline = time.monotonic() + E2E_LOAD_TIMEOUT_SECONDS
-            self.client.load_collection(self.collection_name, timeout=E2E_LOAD_TIMEOUT_SECONDS)
-            self._wait_collection_state(LoadState.Loaded, deadline)
+            # The case's optimize timeout bounds the synchronous wait for 100% load progress.
+            self.client.load_collection(self.collection_name)
+            self._wait_collection_state(LoadState.Loaded, float("inf"))
 
     def optimize(self, data_size: int | None = None):
         assert self.client, "Please call self.init() before"

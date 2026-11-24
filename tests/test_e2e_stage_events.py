@@ -191,6 +191,16 @@ def test_reload_measures_unload_and_load_after_combined_stage(monkeypatch, capfd
     monkeypatch.setenv("E2E_COLLECTION_RELOAD", "1")
     db = OptimizeFixture()._milvus(force_merge_enabled=False)
     db.client.get_load_state.side_effect = [{"state": LoadState.NotLoad}, {"state": LoadState.Loaded}]
+    elapsed = 0
+    monkeypatch.setattr("time.monotonic", lambda: elapsed)
+    monkeypatch.setattr("time.monotonic_ns", lambda: elapsed * 10**9)
+
+    def slow_load(collection_name, timeout=None):
+        nonlocal elapsed
+        assert timeout is None
+        elapsed += 601
+
+    db.client.load_collection.side_effect = slow_load
     db._optimize()
     events = records(capfd.readouterr().out)
     parent = next(event for event in events if event["stage"] == "index_compaction" and event["state"] == "start")
@@ -201,6 +211,8 @@ def test_reload_measures_unload_and_load_after_combined_stage(monkeypatch, capfd
         for name in ("collection_unload", "collection_load")
     ]
     assert unload["reload_id"] == load["reload_id"]
+    load_start = next(event for event in events if event["stage"] == "collection_load" and event["state"] == "start")
+    assert load["monotonic_ns"] - load_start["monotonic_ns"] == 601 * 10**9
     assert unload["profile"] is False
     db.client.release_collection.assert_called_once()
     db.client.load_collection.assert_called_once()

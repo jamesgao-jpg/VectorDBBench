@@ -20,6 +20,8 @@ from .dataset import (
     get_dataset_manager,
 )
 
+from .widetable import WideTable, WideTableManager
+
 log = logging.getLogger(__name__)
 
 FTS_FILTER_ID_FIELD = "filter_id"
@@ -67,6 +69,11 @@ class CaseType(Enum):
     Performance1024D10M = 20
 
     Performance1536D50K = 50
+
+    WideTable500K = 504
+    WideTable2M = 505
+    WideTable6M = 506
+    WideTable10M = 507
 
     Custom = 100
     PerformanceCustomDataset = 101
@@ -209,6 +216,42 @@ class Performance768D10M(PerformanceCase):
     Results will show index building time, recall, and maximum QPS."""
     load_timeout: float | int = config.LOAD_TIMEOUT_768D_10M
     optimize_timeout: float | int | None = config.OPTIMIZE_TIMEOUT_768D_10M
+
+
+class WideTable500KCase(PerformanceCase):
+    case_id: CaseType = CaseType.WideTable500K
+    dataset: DatasetManager = WideTableManager(data=WideTable(size=500_000))
+    name: str = "Wide-table 500K"
+    description: str = "Full-schema 1B-clean prefix with fixed COSINE queries on emb_768."
+    load_timeout: int = 21600
+    optimize_timeout: int = 7200
+
+
+class WideTable2MCase(PerformanceCase):
+    case_id: CaseType = CaseType.WideTable2M
+    dataset: DatasetManager = WideTableManager(data=WideTable(size=2_000_000))
+    name: str = "Wide-table 2M"
+    description: str = "Full-schema 1B-clean prefix with fixed COSINE queries on emb_768."
+    load_timeout: int = 21600
+    optimize_timeout: int = 7200
+
+
+class WideTable6MCase(PerformanceCase):
+    case_id: CaseType = CaseType.WideTable6M
+    dataset: DatasetManager = WideTableManager(data=WideTable(size=6_000_000))
+    name: str = "Wide-table 6M"
+    description: str = "Full-schema 1B-clean prefix with fixed COSINE queries on emb_768."
+    load_timeout: int = 21600
+    optimize_timeout: int = 7200
+
+
+class WideTable10MCase(PerformanceCase):
+    case_id: CaseType = CaseType.WideTable10M
+    dataset: DatasetManager = WideTableManager(data=WideTable(size=10_000_000))
+    name: str = "Wide-table 10M"
+    description: str = "Full-schema 1B-clean prefix with fixed COSINE queries on emb_768."
+    load_timeout: int = 21600
+    optimize_timeout: int = 7200
 
 
 class IntFilterPerformanceCase(PerformanceCase):
@@ -1014,6 +1057,10 @@ type2case = {
     CaseType.CapacityDim128: CapacityDim128,
     CaseType.Performance768D100M: Performance768D100M,
     CaseType.Performance768D10M: Performance768D10M,
+    CaseType.WideTable500K: WideTable500KCase,
+    CaseType.WideTable2M: WideTable2MCase,
+    CaseType.WideTable6M: WideTable6MCase,
+    CaseType.WideTable10M: WideTable10MCase,
     CaseType.Performance768D1M: Performance768D1M,
     CaseType.Performance768D10M1P: Performance768D10M1P,
     CaseType.Performance768D1M1P: Performance768D1M1P,

@@ -105,6 +105,12 @@ class Milvus(VectorDB):
             self._sort_index_name = self._scalar_id_index_name
             self._sort_index_field = self._scalar_id_field
 
+        self.wide_table_rows = kwargs.get("wide_table_rows")
+        if self.wide_table_rows:
+            self._primary_field = "calibration_id"
+            self._vector_field = "emb_768"
+            self._main_index_name = "emb_768_idx"
+
         self.multitenant_tenant_labels: list[str] = kwargs.get("multitenant_tenant_labels", [])
         if self.multitenant_tenant_labels:
             self._multitenant_partition_key_field = "labels"
@@ -127,7 +133,11 @@ class Milvus(VectorDB):
 
         if not client.has_collection(self.collection_name):
             schema = MilvusClient.create_schema()
-            if self._is_fts:
+            if self.wide_table_rows:
+                from .widetable_schema import collection_schema
+
+                schema = collection_schema()
+            elif self._is_fts:
                 analyzer_params = (
                     self.case_config.analyzer_param()
                     if hasattr(self.case_config, "analyzer_param")
@@ -242,6 +252,12 @@ class Milvus(VectorDB):
 
     def _build_index_params(self):
         index_params = MilvusClient.prepare_index_params()
+        if getattr(self, "wide_table_rows", None):
+            from .widetable_schema import INDEXES
+
+            for field, (name, metric) in INDEXES.items():
+                index_params.add_index(field_name=field, index_name=name, index_type="AUTOINDEX", metric_type=metric)
+            return index_params
         if self._is_fts:
             sparse_idx = (
                 self.case_config.sparse_index_param()
@@ -464,6 +480,23 @@ class Milvus(VectorDB):
             combined = stage("index_compaction") if reload_enabled else nullcontext()
             with combined:
                 self._prepare_index_compaction()
+                if getattr(self, "wide_table_rows", None):
+                    from .widetable_schema import INDEXES
+
+                    for name, _ in INDEXES.values():
+                        deadline = time.monotonic() + E2E_LOAD_TIMEOUT_SECONDS
+                        while time.monotonic() < deadline:
+                            info = self.client.describe_index(self.collection_name, name)
+                            if (str(info.get("state")) == "Finished" and int(info["pending_index_rows"]) == 0
+                                    and int(info["indexed_rows"]) >= self.wide_table_rows):
+                                break
+                            time.sleep(5)
+                        else:
+                            raise TimeoutError(f"Wide-table index did not become ready: {name}")
+                    rows = self.client.query(self.collection_name, filter="", output_fields=["count(*)"],
+                                             consistency_level="Strong")
+                    if rows[0]["count(*)"] != self.wide_table_rows:
+                        raise RuntimeError("Wide-table strong row count differs from the configured prefix")
             prepared = True
             if reload_enabled:
                 self._reload_collection()

@@ -225,7 +225,13 @@ class CaseRunner(BaseModel):
         if "collection_name" in db_config_dict and not collection_name:
             collection_name = db_config_dict.pop("collection_name")
 
+        from .widetable import WideTableManager
+
         extra_db_kwargs = {}
+        if isinstance(self.ca.dataset, WideTableManager):
+            if self.config.db not in {DB.Milvus, DB.ZillizCloud} or not drop_old:
+                raise ValueError("Wide-table cases require a fresh Milvus or Zilliz Cloud collection")
+            extra_db_kwargs["wide_table_rows"] = self.ca.dataset.data.size
         if collection_name:
             extra_db_kwargs["collection_name"] = collection_name
         if self.ca.is_multitenant:
@@ -595,6 +601,10 @@ class CaseRunner(BaseModel):
 
     def _load_train_data(self):
         """Insert vector or FTS train data concurrently and get insert duration."""
+        from .widetable import WideTableManager
+
+        if isinstance(self.ca.dataset, WideTableManager):
+            return self.ca.dataset.insert(self.db, self.config.load_concurrency or 4, self.config.insert_batch_size)
         try:
             runner_kwargs = {}
             if self.ca.is_multitenant:

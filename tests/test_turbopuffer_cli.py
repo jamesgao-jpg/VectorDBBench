@@ -433,3 +433,243 @@ def test_turbopuffer_warm_cache_times_out(monkeypatch: MonkeyPatch) -> None:
         TurboPuffer._warm_cache(FakeNamespace(), timeout=15)
 
     assert now[0] == 15
+
+
+def test_turbopuffer_init_does_not_warm_cache_or_query_metadata(monkeypatch: MonkeyPatch) -> None:
+    calls = []
+
+    class FakeNamespace:
+        def metadata(self):
+            calls.append("metadata")
+            return SimpleNamespace(approx_row_count=100)
+
+        def hint_cache_warm(self):
+            calls.append("hint_cache_warm")
+            return SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted")
+
+    class FakeClient:
+        def namespace(self, name: str):
+            return FakeNamespace()
+
+    monkeypatch.setattr(TurboPuffer, "_create_client", lambda self: FakeClient())
+    db = TurboPuffer(
+        dim=2,
+        db_config={"api_key": "secret", "region": "aws-us-west-2", "namespace": "laion100m"},
+        db_case_config=turbopuffer_client.TurboPufferIndexConfig(metric_type=MetricType.L2),
+        drop_old=False,
+    )
+
+    with db.init():
+        pass
+
+    assert calls == []
+
+
+def test_turbopuffer_prepare_search_warms_non_empty_single_tenant_namespace(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    warmed = []
+
+    class FakeNamespace:
+        def __init__(self, name: str, rows: int):
+            self.name = name
+            self.rows = rows
+
+        def metadata(self):
+            return SimpleNamespace(approx_row_count=self.rows)
+
+        def hint_cache_warm(self):
+            warmed.append(self.name)
+            return SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted")
+
+    monkeypatch.setattr(turbopuffer_client.time, "sleep", lambda _seconds: None)
+    db = object.__new__(TurboPuffer)
+    db.namespace = "laion100m"
+    db.multitenant_namespace_prefix = "mt_"
+    db.multitenant_tenant_labels = []
+    db._ns_cache = {}
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(metric_type=MetricType.L2)
+    db.client = SimpleNamespace(namespace=lambda name: FakeNamespace(name, rows=100))
+
+    db.prepare_search()
+    assert warmed == ["laion100m", "laion100m"]
+
+    warmed.clear()
+    db._ns_cache = {}
+    db.client = SimpleNamespace(namespace=lambda name: FakeNamespace(name, rows=0))
+    db.prepare_search()
+    assert warmed == []
+
+
+def test_turbopuffer_prepare_search_respects_multitenant_warmup_policy(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    warmed = []
+
+    class FakeNamespace:
+        def __init__(self, name: str):
+            self.name = name
+
+        def metadata(self):
+            return SimpleNamespace(approx_row_count=50)
+
+        def hint_cache_warm(self):
+            warmed.append(self.name)
+            return SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted")
+
+    monkeypatch.setattr(turbopuffer_client.time, "sleep", lambda _seconds: None)
+    db = object.__new__(TurboPuffer)
+    db.namespace = "base"
+    db.multitenant_namespace_prefix = "mt_"
+    db.multitenant_tenant_labels = ["tenant_0000", "tenant_0001"]
+    db._ns_cache = {}
+    db.client = SimpleNamespace(namespace=lambda name: FakeNamespace(name))
+
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(
+        metric_type=MetricType.COSINE,
+        multitenant_warmup_policy=turbopuffer_client.TurboPufferMultitenantWarmupPolicy.NONE,
+    )
+    db.prepare_search()
+    assert warmed == []
+
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(
+        metric_type=MetricType.COSINE,
+        multitenant_warmup_policy=turbopuffer_client.TurboPufferMultitenantWarmupPolicy.ALL,
+    )
+    db.prepare_search()
+    assert warmed == ["mt_tenant_0000", "mt_tenant_0000", "mt_tenant_0001", "mt_tenant_0001"]
+
+
+def test_turbopuffer_search_embedding_forwards_best_practice_options() -> None:
+    from vectordb_bench.backend.payload import PayloadProfile
+
+    captured = []
+
+    class FakeNamespace:
+        def __init__(self):
+            self.with_raw_response = SimpleNamespace(query=self._raw_query)
+
+        def _raw_query(self, **kwargs):
+            captured.append(kwargs)
+            return SimpleNamespace(http_response=SimpleNamespace(content=b'{"rows": [{"id": 42}]}'))
+
+    db = object.__new__(TurboPuffer)
+    db.namespace = "laion100m"
+    db.consistency_level = "eventual"
+    db.expr = ("label", "Eq", "label_1p")
+    db._vector_field = "vector"
+    db._scalar_payload_label_field = "label"
+    db.multitenant_namespace_prefix = "mt_"
+    db._ns_cache = {"laion100m": FakeNamespace()}
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(
+        metric_type=MetricType.L2,
+        probes=400,
+        vector_type="f16",
+    )
+
+    assert db.search_embedding([0.5, 0.25], k=100, payload_profile=PayloadProfile.VECTOR) == [42]
+    assert captured[0]["consistency"] == {"level": "eventual"}
+    assert captured[0]["include_attributes"] == ["vector"]
+    assert captured[0]["vector_encoding"] == "base64"
+    assert captured[0]["extra_body"] == {"__debug_settings": {"probes_min": 400, "probes_max": 400}}
+    assert isinstance(captured[0]["rank_by"][2], str)
+
+    db.consistency_level = "strong"
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(metric_type=MetricType.L2, probes=None)
+    assert db.search_embedding([0.5, 0.25], k=10, payload_profile=PayloadProfile.SCALAR_LABEL) == [42]
+    assert "consistency" not in captured[1]
+    assert "extra_body" not in captured[1]
+    assert "vector_encoding" not in captured[1]
+    assert captured[1]["include_attributes"] == ["label"]
+
+
+def test_case_runner_calls_prepare_search_once_only_when_load_skipped(monkeypatch: MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from vectordb_bench.backend.cases import CloudPayloadSearchCase
+    from vectordb_bench.backend.clients import DB
+    from vectordb_bench.backend.clients.api import EmptyDBCaseConfig, VectorDB
+    from vectordb_bench.backend.data_source import DatasetSource
+    from vectordb_bench.backend.task_runner import CaseRunner, RunningStatus
+    from vectordb_bench.models import CaseConfig, CaseType, TaskConfig, TaskStage
+
+    events = []
+
+    class WarmableDB(VectorDB):
+        def __init__(self):
+            pass
+
+        @contextmanager
+        def init(self):
+            events.append("init")
+            yield
+
+        def prepare_search(self):
+            events.append("prepare_search")
+
+        def insert_embeddings(self, embeddings, metadata, labels_data=None, **kwargs):
+            return len(embeddings), None
+
+        def search_embedding(self, query, k=100, timeout=None):
+            return []
+
+        def optimize(self, data_size=None):
+            events.append("optimize")
+
+    class PlainDB(VectorDB):
+        def __init__(self):
+            pass
+
+        @contextmanager
+        def init(self):
+            events.append("plain_init")
+            yield
+
+        def insert_embeddings(self, embeddings, metadata, labels_data=None, **kwargs):
+            return len(embeddings), None
+
+        def search_embedding(self, query, k=100, timeout=None):
+            return []
+
+        def optimize(self, data_size=None):
+            pass
+
+    def make_runner(db_obj, stages):
+        case = CloudPayloadSearchCase()
+        task = TaskConfig(
+            db=DB.Test,
+            db_config=DB.Test.config_cls(),
+            db_case_config=EmptyDBCaseConfig(),
+            case_config=CaseConfig(case_id=CaseType.CloudPayloadSearchCase),
+            stages=stages,
+        )
+        runner = CaseRunner(
+            run_id="run-id",
+            config=task,
+            ca=case,
+            status=RunningStatus.PENDING,
+            dataset_source=DatasetSource.S3,
+        )
+        runner.db = db_obj
+        monkeypatch.setattr(runner, "_init_search_runners", lambda: events.append("init_runners"))
+        monkeypatch.setattr(runner, "_conc_search", lambda: (100.0, [1], [100.0], [0.1], [0.1], [0.1], [0.1]))
+        monkeypatch.setattr(runner, "_load_data", lambda: (10, 1.0))
+        monkeypatch.setattr(runner, "_optimize", lambda: (events.append("optimize") or 0.5))
+        return runner
+
+    # Skip-load run calls prepare_search once before search runners.
+    runner = make_runner(WarmableDB(), [TaskStage.SEARCH_CONCURRENT])
+    runner._run_perf_case(drop_old=False)
+    assert events == ["init", "prepare_search", "init_runners"]
+
+    # Load + search run skips prepare_search because optimize() already ran.
+    events.clear()
+    runner = make_runner(WarmableDB(), [TaskStage.DROP_OLD, TaskStage.LOAD, TaskStage.SEARCH_CONCURRENT])
+    runner._run_perf_case(drop_old=True)
+    assert events == ["optimize", "init_runners"]
+
+    # Backends that do not override prepare_search do not trigger an extra init().
+    events.clear()
+    runner = make_runner(PlainDB(), [TaskStage.SEARCH_CONCURRENT])
+    runner._run_perf_case(drop_old=False)
+    assert events == ["init_runners"]

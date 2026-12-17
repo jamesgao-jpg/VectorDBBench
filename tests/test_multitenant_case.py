@@ -180,9 +180,14 @@ class FakeTurboNamespace:
     def __init__(self):
         self.write_calls = []
         self.query_calls = []
+        self.with_raw_response = SimpleNamespace(query=self._raw_query)
 
     def write(self, **kwargs):
         self.write_calls.append(kwargs)
+
+    def _raw_query(self, **kwargs):
+        self.query_calls.append(kwargs)
+        return SimpleNamespace(http_response=SimpleNamespace(content=b'{"rows": [{"id": "10"}]}'))
 
     def query(self, **kwargs):
         self.query_calls.append(kwargs)
@@ -236,7 +241,9 @@ def test_turbopuffer_groups_multitenant_insert_and_search(monkeypatch):
     assert result == [10]
     assert fake_client.namespaces["mt_tenant_0000"].write_calls[0]["upsert_columns"]["id"] == [0, 2]
     assert fake_client.namespaces["mt_tenant_0001"].write_calls[0]["upsert_columns"]["id"] == [1]
-    assert fake_client.namespaces["mt_tenant_0001"].query_calls
+    query_call = fake_client.namespaces["mt_tenant_0001"].query_calls[0]
+    assert query_call["consistency"] == {"level": "eventual"}
+    assert isinstance(query_call["rank_by"][2], str)
 
 
 def test_turbopuffer_multitenant_insert_preserves_scalar_payload_labels(monkeypatch):
@@ -382,12 +389,16 @@ def test_turbopuffer_pins_multitenant_namespaces_on_init(monkeypatch):
 
 
 def test_turbopuffer_supports_scalar_label_payload_for_multitenant_search() -> None:
+    from vectordb_bench.backend.clients.api import MetricType
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
     from vectordb_bench.backend.clients.turbopuffer.turbopuffer import TurboPuffer
 
     fake_client = FakeTurboClient()
     db = TurboPuffer.__new__(TurboPuffer)
     db.client = fake_client
     db.namespace = "single"
+    db.consistency_level = "eventual"
+    db.db_case_config = TurboPufferIndexConfig(metric_type=MetricType.COSINE)
     db.multitenant_namespace_prefix = "mt_"
     db._ns_cache = {}
     db._vector_field = "vector"
@@ -402,4 +413,6 @@ def test_turbopuffer_supports_scalar_label_payload_for_multitenant_search() -> N
         payload_profile=PayloadProfile.SCALAR_LABEL,
         tenant="tenant_0001",
     ) == [10]
-    assert fake_client.namespaces["mt_tenant_0001"].query_calls[0]["include_attributes"] == ["scalar_label"]
+    query_call = fake_client.namespaces["mt_tenant_0001"].query_calls[0]
+    assert query_call["include_attributes"] == ["scalar_label"]
+    assert query_call["consistency"] == {"level": "eventual"}

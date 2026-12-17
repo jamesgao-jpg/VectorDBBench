@@ -258,6 +258,10 @@ class VectorDB(ABC):
         """
         raise NotImplementedError
 
+    def prepare_search(self) -> None:
+        """Optional one-time preparation before warm search stages (e.g., cache warmup on --skip-load)."""
+        return
+
     def need_normalize_cosine(self) -> bool:
         """Wheather this database need to normalize dataset to support COSINE"""
         return False

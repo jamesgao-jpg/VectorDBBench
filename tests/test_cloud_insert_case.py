@@ -373,11 +373,14 @@ def test_turbopuffer_insert_can_disable_backpressure():
 
 
 def test_turbopuffer_insert_serializes_numpy_vectors():
+    import base64
+
     db = TurboPuffer.__new__(TurboPuffer)
     db.with_scalar_labels = False
     db._scalar_id_field = "id"
     db._vector_field = "vector"
     db.metric = "cosine_distance"
+    db.dim = 2
     db.db_case_config = TurboPufferIndexConfig(disable_backpressure=False)
 
     class Namespace:
@@ -392,7 +395,37 @@ def test_turbopuffer_insert_serializes_numpy_vectors():
 
     assert error is None
     assert insert_count == 1
-    assert db.ns.kwargs["upsert_columns"]["vector"] == [[0.1, 0.2]]
+    encoded = db.ns.kwargs["upsert_columns"]["vector"]
+    assert len(encoded) == 1
+    assert isinstance(encoded[0], str)
+    decoded = np.frombuffer(base64.b64decode(encoded[0]), dtype="<f4")
+    assert np.allclose(decoded, [0.1, 0.2])
+    assert "schema" not in db.ns.kwargs
+
+
+def test_turbopuffer_insert_f16_sends_vector_schema():
+    db = TurboPuffer.__new__(TurboPuffer)
+    db.with_scalar_labels = False
+    db._scalar_id_field = "id"
+    db._vector_field = "vector"
+    db.metric = "euclidean_squared"
+    db.dim = 768
+    db.db_case_config = TurboPufferIndexConfig(disable_backpressure=True, vector_type="f16")
+
+    class Namespace:
+        kwargs = None
+
+        def write(self, **kwargs):
+            self.kwargs = kwargs
+
+    db.ns = Namespace()
+
+    insert_count, error = db.insert_embeddings([[0.1, 0.2]], [1])
+
+    assert error is None
+    assert insert_count == 1
+    assert db.ns.kwargs["schema"] == {"vector": {"type": "[768]f16", "ann": True}}
+    assert db.ns.kwargs["disable_backpressure"] is True
 
 
 def test_turbopuffer_insert_returns_write_error():
@@ -645,6 +678,31 @@ def test_turbopuffer_insert_readiness_uses_nested_unindexed_bytes():
     assert status["fully_searchable"] is True
     assert status["fully_indexed"] is False
     assert status["additional_parameters"] == {"disable_backpressure": False}
+
+
+def test_turbopuffer_insert_readiness_waits_while_index_status_updating():
+    db = TurboPuffer.__new__(TurboPuffer)
+    db.db_case_config = TurboPufferIndexConfig(disable_backpressure=True)
+    db.ns = type(
+        "Namespace",
+        (),
+        {"metadata": lambda self: {"index": {"status": "updating", "unindexed_bytes": 0}}},
+    )()
+
+    status = db.poll_insert_readiness(10)
+
+    assert status["fully_searchable"] is True
+    assert status["fully_indexed"] is False
+
+    db.ns = type(
+        "Namespace",
+        (),
+        {"metadata": lambda self: {"index": {"status": "up-to-date"}}},
+    )()
+    ready = db.poll_insert_readiness(10)
+
+    assert ready["fully_searchable"] is True
+    assert ready["fully_indexed"] is True
 
 
 def test_cloud_insert_runner_records_insert_and_readiness_metrics(monkeypatch):

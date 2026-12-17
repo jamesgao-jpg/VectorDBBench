@@ -430,7 +430,7 @@ class CaseRunner(BaseModel):
                 else:
                     log.info("Data loading skipped")
             if TaskStage.SEARCH_SERIAL in self.config.stages or TaskStage.SEARCH_CONCURRENT in self.config.stages:
-                self._init_search_runners()
+                self._prepare_search_runners(drop_old=drop_old)
                 if TaskStage.SEARCH_CONCURRENT in self.config.stages:
                     search_results = self._conc_search()
                     (
@@ -662,6 +662,19 @@ class CaseRunner(BaseModel):
             raise e from None
         finally:
             self.stop()
+
+    def _prepare_search(self, *, drop_old: bool = False) -> None:
+        if drop_old and TaskStage.LOAD in self.config.stages:
+            return
+        prepare_search = getattr(self.db, "prepare_search", None)
+        if prepare_search is None or getattr(prepare_search, "__func__", None) is api.VectorDB.prepare_search:
+            return
+        with self.db.init():
+            prepare_search()
+
+    def _prepare_search_runners(self, *, drop_old: bool) -> None:
+        self._prepare_search(drop_old=drop_old)
+        self._init_search_runners()
 
     @utils.time_it
     def _optimize_task(self) -> None:

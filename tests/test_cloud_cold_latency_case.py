@@ -470,3 +470,63 @@ def test_cloud_cold_latency_case_rejects_load_stage():
 
     with pytest.raises(ValueError, match="search-only"):
         runner._run_cloud_cold_latency_case(drop_old=False)
+
+
+def test_turbopuffer_cloud_cold_latency_does_not_warm_cache_before_cold_pass(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from vectordb_bench.backend.clients.api import MetricType
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
+    from vectordb_bench.backend.clients.turbopuffer.turbopuffer import TurboPuffer
+
+    events = []
+
+    class FakeNamespace:
+        def __init__(self):
+            self.with_raw_response = SimpleNamespace(query=self._raw_query)
+
+        def metadata(self):
+            events.append("metadata")
+            return SimpleNamespace(approx_row_count=100)
+
+        def hint_cache_warm(self):
+            events.append("hint_cache_warm")
+            return SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted")
+
+        def _raw_query(self, **kwargs):
+            events.append(("query", kwargs))
+            return SimpleNamespace(http_response=SimpleNamespace(content=b'{"rows": [{"id": 1}]}'))
+
+    fake_ns = FakeNamespace()
+    monkeypatch.setattr(
+        TurboPuffer,
+        "_create_client",
+        lambda self: SimpleNamespace(namespace=lambda _name: fake_ns),
+    )
+
+    db = TurboPuffer(
+        dim=2,
+        db_config={"api_key": "secret", "region": "aws-us-west-2", "namespace": "laion100m_bulk"},
+        db_case_config=TurboPufferIndexConfig(metric_type=MetricType.L2),
+        drop_old=False,
+    )
+    perf_values = iter([0.0, 0.4, 0.4, 0.5])
+    monkeypatch.setattr("vectordb_bench.backend.runner.cold_warm_runner.time.perf_counter", lambda: next(perf_values))
+
+    runner = ColdWarmSearchRunner(
+        db=db,
+        test_data=[[0.1, 0.2]],
+        k=100,
+        payload_profile=PayloadProfile.IDS_ONLY,
+        query_count=1,
+    )
+    stats = runner.run()
+
+    assert stats["cold_stats"]["first_query_latency"] == 0.4
+    assert stats["warm_stats"]["first_query_latency"] == 0.1
+    assert [e for e in events if isinstance(e, str)] == []
+    assert len(events) == 2
+    assert events[0][1]["consistency"] == {"level": "eventual"}
+    assert isinstance(events[0][1]["rank_by"][2], str)

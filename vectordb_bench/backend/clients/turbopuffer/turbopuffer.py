@@ -249,15 +249,6 @@ class TurboPuffer(VectorDB):
         self._ns_cache = {}
         self.ns = self.client.namespace(self.namespace)
         self._apply_namespace_pinning()
-        # Only warm cache if namespace has data (skip during initial load)
-        if not self.multitenant_tenant_labels:
-            try:
-                row_count = getattr(self.ns.metadata(), "approx_row_count", 0) or 0
-                if row_count > 0:
-                    log.debug(f"Namespace has {row_count} rows, ensuring cache is warm...")
-                    self._warm_cache(self.ns)
-            except Exception as e:
-                log.warning(f"Could not check namespace metadata: {e}")
         yield
 
     def supports_multitenant(self) -> bool:
@@ -292,6 +283,25 @@ class TurboPuffer(VectorDB):
             ns = self._namespace_for_tenant(namespace)
             self._wait_for_index(ns)
             self._warm_cache(ns)
+
+    def prepare_search(self) -> None:
+        warmed_namespaces = self._warmup_target_namespaces()
+        if not warmed_namespaces:
+            log.info("TurboPuffer cache warmup skipped")
+            return
+        for namespace in warmed_namespaces:
+            ns = self._namespace_for_tenant(namespace)
+            try:
+                meta = ns.metadata()
+            except Exception as e:
+                log.warning(f"Could not check namespace metadata: {e}")
+                continue
+            row_count = (
+                meta.get("approx_row_count", 0) if isinstance(meta, dict) else getattr(meta, "approx_row_count", 0)
+            ) or 0
+            if row_count > 0:
+                log.debug(f"Namespace has {row_count} rows, ensuring cache is warm...")
+                self._warm_cache(ns)
 
     def _touched_tenant_labels(self) -> list[str]:
         return sorted(getattr(self, "_multitenant_touched_tenants", set())) or self.multitenant_tenant_labels
@@ -472,6 +482,7 @@ class TurboPuffer(VectorDB):
     def poll_insert_readiness(self, expected_count: int) -> dict:
         if getattr(self, "multitenant_tenant_labels", []):
             unindexed_by_tenant = {}
+            updating_tenants = []
             for tenant in self._touched_tenant_labels():
                 metadata = self._namespace_for_tenant(tenant).metadata()
                 if not isinstance(metadata, dict):
@@ -480,10 +491,12 @@ class TurboPuffer(VectorDB):
                 if not isinstance(index, dict):
                     index = index.model_dump() if hasattr(index, "model_dump") else vars(index)
                 unindexed_by_tenant[tenant] = metadata.get("unindexed_bytes", index.get("unindexed_bytes", 0))
+                if index.get("status") == "updating":
+                    updating_tenants.append(tenant)
             max_unindexed_bytes = max(unindexed_by_tenant.values(), default=0)
             return {
                 "fully_searchable": max_unindexed_bytes <= TURBOPUFFER_SEARCHABLE_UNINDEXED_BYTES,
-                "fully_indexed": max_unindexed_bytes == 0,
+                "fully_indexed": max_unindexed_bytes == 0 and not updating_tenants,
                 "additional_parameters": {
                     "disable_backpressure": self.db_case_config.disable_backpressure,
                     "max_unindexed_bytes": max_unindexed_bytes,
@@ -496,9 +509,10 @@ class TurboPuffer(VectorDB):
         if not isinstance(index, dict):
             index = index.model_dump() if hasattr(index, "model_dump") else vars(index)
         unindexed_bytes = metadata.get("unindexed_bytes", index.get("unindexed_bytes", 0))
+        index_status = index.get("status")
         return {
             "fully_searchable": unindexed_bytes <= TURBOPUFFER_SEARCHABLE_UNINDEXED_BYTES,
-            "fully_indexed": unindexed_bytes == 0,
+            "fully_indexed": unindexed_bytes == 0 and index_status != "updating",
             "additional_parameters": {"disable_backpressure": self.db_case_config.disable_backpressure},
         }
 

@@ -368,24 +368,40 @@ class TurboPuffer(VectorDB):
         self._run_parallel_targets(targets, _hint_one)
 
     @staticmethod
+    def _ann_indexes_building(index: Any) -> list[str]:
+        ann = index.get("ann") if isinstance(index, dict) else getattr(index, "ann", None)
+        if not isinstance(ann, dict):
+            return []
+        building = []
+        for field, state in ann.items():
+            ann_status = state.get("status") if isinstance(state, dict) else getattr(state, "status", None)
+            if ann_status not in (None, "ready", "up-to-date"):
+                building.append(f"{field}:{ann_status}")
+        return building
+
+    @staticmethod
     def _wait_for_index(ns: Any, timeout: float = INDEX_TIMEOUT):
-        """Wait for index to be fully built."""
+        """Wait for index (including ANN vector indexes) to be fully built."""
         deadline = time.monotonic() + timeout
         while True:
             index = ns.metadata().index
-            status = getattr(index, "status", None)
-            if status == "up-to-date":
+            status = index.get("status") if isinstance(index, dict) else getattr(index, "status", None)
+            building_ann = TurboPuffer._ann_indexes_building(index)
+            if status == "up-to-date" and not building_ann:
                 log.info("Index is up-to-date")
                 return
-            unindexed = getattr(index, "unindexed_bytes", None)
+            unindexed = (
+                index.get("unindexed_bytes") if isinstance(index, dict) else getattr(index, "unindexed_bytes", None)
+            )
             if time.monotonic() >= deadline:
                 msg = (
                     f"Timed out waiting for TurboPuffer index to be up-to-date "
-                    f"(status={status}, unindexed_bytes={unindexed})"
+                    f"(status={status}, unindexed_bytes={unindexed}, ann_building={building_ann})"
                 )
                 raise TimeoutError(msg)
             log.info(
-                f"Index status: {status}, unindexed_bytes: {unindexed}. Checking again in {INDEX_POLL_INTERVAL}s..."
+                f"Index status: {status}, unindexed_bytes: {unindexed}, ann_building: {building_ann}. "
+                f"Checking again in {INDEX_POLL_INTERVAL}s..."
             )
             time.sleep(INDEX_POLL_INTERVAL)
 
@@ -539,7 +555,7 @@ class TurboPuffer(VectorDB):
                 if not isinstance(index, dict):
                     index = index.model_dump() if hasattr(index, "model_dump") else vars(index)
                 unindexed_by_tenant[tenant] = metadata.get("unindexed_bytes", index.get("unindexed_bytes", 0))
-                if index.get("status") == "updating":
+                if index.get("status") == "updating" or self._ann_indexes_building(index):
                     updating_tenants.append(tenant)
             max_unindexed_bytes = max(unindexed_by_tenant.values(), default=0)
             return {
@@ -560,7 +576,9 @@ class TurboPuffer(VectorDB):
         index_status = index.get("status")
         return {
             "fully_searchable": unindexed_bytes <= TURBOPUFFER_SEARCHABLE_UNINDEXED_BYTES,
-            "fully_indexed": unindexed_bytes == 0 and index_status != "updating",
+            "fully_indexed": (
+                unindexed_bytes == 0 and index_status != "updating" and not self._ann_indexes_building(index)
+            ),
             "additional_parameters": {"disable_backpressure": self.db_case_config.disable_backpressure},
         }
 

@@ -673,3 +673,29 @@ def test_case_runner_calls_prepare_search_once_only_when_load_skipped(monkeypatc
     runner = make_runner(PlainDB(), [TaskStage.SEARCH_CONCURRENT])
     runner._run_perf_case(drop_old=False)
     assert events == ["init_runners"]
+
+
+def test_turbopuffer_wait_for_index_waits_while_ann_building(monkeypatch: MonkeyPatch) -> None:
+    states = iter(
+        [
+            SimpleNamespace(index=SimpleNamespace(status="up-to-date", ann={"vector": {"status": "building"}})),
+            SimpleNamespace(index=SimpleNamespace(status="up-to-date", ann={"vector": {"status": "ready"}})),
+        ]
+    )
+    sleeps = []
+
+    class FakeNamespace:
+        def metadata(self):
+            return next(states)
+
+    monkeypatch.setattr(turbopuffer_client.time, "sleep", lambda s: sleeps.append(s))
+
+    TurboPuffer._wait_for_index(FakeNamespace(), timeout=60)
+    assert len(sleeps) == 1
+
+
+def test_turbopuffer_index_config_vector_bytes_per_dim() -> None:
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
+
+    assert TurboPufferIndexConfig(vector_type="f32").vector_bytes_per_dim == 4
+    assert TurboPufferIndexConfig(vector_type="f16").vector_bytes_per_dim == 2

@@ -180,7 +180,7 @@ def test_turbopuffer_multitenant_optimize_skips_base_namespace_by_default(
     db.optimize()
 
     assert warmed == []
-    assert hinted == ["mt_tenant_0000", "mt_tenant_0001"]
+    assert sorted(hinted) == ["mt_tenant_0000", "mt_tenant_0001"]
 
 
 def test_turbopuffer_multitenant_optimize_can_warm_all_tenant_namespaces(
@@ -225,7 +225,7 @@ def test_turbopuffer_multitenant_optimize_can_warm_all_tenant_namespaces(
     db.optimize()
 
     assert warmed == ["mt_tenant_0000", "mt_tenant_0000", "mt_tenant_0001", "mt_tenant_0001"]
-    assert hinted == ["mt_tenant_0000", "mt_tenant_0001"]
+    assert sorted(hinted) == ["mt_tenant_0000", "mt_tenant_0001"]
 
 
 def test_turbopuffer_cli_skips_multitenant_pin_namespaces_during_dry_run(

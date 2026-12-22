@@ -194,6 +194,11 @@ class VectorDB(ABC):
     # init() per thread instead of sharing the parent connection.
     thread_safe: bool = True
 
+    # Whether multitenant bulk loads should group rows into single-tenant batches
+    # before calling insert_embeddings (avoids per-tenant request fragmentation on
+    # namespace-per-tenant backends such as TurboPuffer).
+    prefers_tenant_grouped_insert: bool = False
+
     @classmethod
     def filter_supported(cls, filters: Filter) -> bool:
         """Ensure that the filters are supported before testing filtering cases."""

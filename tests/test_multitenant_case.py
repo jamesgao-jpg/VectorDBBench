@@ -416,3 +416,178 @@ def test_turbopuffer_supports_scalar_label_payload_for_multitenant_search() -> N
     query_call = fake_client.namespaces["mt_tenant_0001"].query_calls[0]
     assert query_call["include_attributes"] == ["scalar_label"]
     assert query_call["consistency"] == {"level": "eventual"}
+
+
+def test_turbopuffer_multitenant_first_tenant_error_is_retryable(monkeypatch) -> None:
+    from vectordb_bench.backend.clients.api import MetricType
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
+    from vectordb_bench.backend.clients.turbopuffer.turbopuffer import TurboPuffer
+
+    class AlwaysFailingNamespace(FakeTurboNamespace):
+        def write(self, **kwargs):
+            self.write_calls.append(kwargs)
+            raise RuntimeError("transient 503")
+
+    class FailingTurboClient:
+        def __init__(self):
+            self.namespaces = {}
+
+        def namespace(self, name):
+            self.namespaces.setdefault(name, AlwaysFailingNamespace())
+            return self.namespaces[name]
+
+    fake_client = FailingTurboClient()
+    monkeypatch.setattr(TurboPuffer, "_create_client", lambda self: fake_client)
+
+    db = TurboPuffer(
+        dim=2,
+        db_config={
+            "api_key": "k",
+            "region": "r",
+            "api_base_url": None,
+            "namespace": "single",
+            "multitenant_namespace_prefix": "mt_",
+        },
+        db_case_config=TurboPufferIndexConfig(metric_type=MetricType.COSINE),
+        drop_old=False,
+    )
+
+    with db.init():
+        count, err = db.insert_embeddings(
+            embeddings=[[1.0, 0.0], [0.0, 1.0]],
+            metadata=[0, 1],
+            tenant_labels_data=["tenant_0000", "tenant_0000"],
+        )
+
+    assert count == 0
+    assert isinstance(err, RuntimeError)
+    assert getattr(err, "non_retryable", False) is False
+
+
+def test_turbopuffer_multitenant_drop_old_deletes_all_tenants(monkeypatch) -> None:
+    from vectordb_bench.backend.clients.api import MetricType
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
+    from vectordb_bench.backend.clients.turbopuffer.turbopuffer import TurboPuffer
+
+    deleted = []
+
+    class DeleteTrackingNamespace(FakeTurboNamespace):
+        def __init__(self, name: str):
+            super().__init__()
+            self.name = name
+
+        def delete_all(self):
+            deleted.append(self.name)
+
+    class DeleteTrackingClient:
+        def namespace(self, name: str):
+            return DeleteTrackingNamespace(name)
+
+    monkeypatch.setattr(TurboPuffer, "_create_client", lambda self: DeleteTrackingClient())
+
+    TurboPuffer(
+        dim=2,
+        db_config={
+            "api_key": "k",
+            "region": "r",
+            "api_base_url": None,
+            "namespace": "single",
+            "multitenant_namespace_prefix": "mt_",
+        },
+        db_case_config=TurboPufferIndexConfig(metric_type=MetricType.COSINE),
+        drop_old=True,
+        multitenant_tenant_labels=["tenant_0000", "tenant_0001", "tenant_0002"],
+    )
+
+    assert sorted(deleted) == ["mt_tenant_0000", "mt_tenant_0001", "mt_tenant_0002"]
+
+
+def test_concurrent_insert_runner_groups_batches_by_tenant(monkeypatch) -> None:
+    import contextlib
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+    import polars as pl
+
+    from vectordb_bench.backend.runner.concurrent_runner import ConcurrentInsertRunner
+
+    calls = []
+
+    class FakeGroupedDB:
+        name = "TurboPuffer"
+        thread_safe = True
+        prefers_tenant_grouped_insert = True
+
+        @contextlib.contextmanager
+        def init(self):
+            yield
+
+        def insert_embeddings(self, embeddings, metadata, labels_data=None, tenant_labels_data=None, **kwargs):
+            calls.append(
+                {
+                    "metadata": list(metadata),
+                    "embeddings": list(embeddings),
+                    "labels_data": list(labels_data) if labels_data is not None else None,
+                    "tenant_labels_data": list(tenant_labels_data) if tenant_labels_data is not None else None,
+                }
+            )
+            return len(metadata), None
+
+    class FakeTenantCase:
+        is_multitenant = True
+
+        def tenant_labels(self):
+            return [f"tenant_{i:04d}" for i in range(5)]
+
+        def tenant_labels_for_ids(self, row_ids):
+            return [f"tenant_{int(r) % 5:04d}" for r in row_ids]
+
+    rows = [{"id": i, "emb": np.array([float(i), float(i + 1)], dtype=np.float32)} for i in range(15)]
+    scalar_labels = pl.DataFrame({"labels": [f"lbl_{i}" for i in range(15)]})
+
+    class FakeDataset:
+        data = SimpleNamespace(
+            train_id_field="id",
+            train_vector_field="emb",
+            scalar_labels_file_separated=True,
+            size=15,
+            dim=2,
+        )
+
+        def __init__(self):
+            self.scalar_labels = scalar_labels
+
+        def iter_batches(self, batch_size: int):
+            for offset in range(0, len(rows), 4):
+                yield pd.DataFrame(rows[offset : offset + 4])
+
+    runner = ConcurrentInsertRunner(
+        db=FakeGroupedDB(),
+        dataset=FakeDataset(),
+        normalize=False,
+        max_workers=2,
+        batch_size=2,
+        with_scalar_labels=True,
+        tenant_case=FakeTenantCase(),
+    )
+    # Force multiple window passes (5 tenants with window_size=2 -> 3 passes).
+    monkeypatch.setattr(runner, "_tenant_window_size", lambda _n: 2)
+
+    total = runner.task()
+
+    assert total == 15
+    # Every insert_embeddings call must contain exactly one tenant and at most batch_size=2 rows.
+    seen_ids = {}
+    for call in calls:
+        tenants = set(call["tenant_labels_data"])
+        assert len(tenants) == 1
+        assert len(call["metadata"]) <= 2
+        tenant = next(iter(tenants))
+        for row_id, lbl in zip(call["metadata"], call["labels_data"], strict=True):
+            assert tenant == f"tenant_{row_id % 5:04d}"
+            assert lbl == f"lbl_{row_id}"
+            seen_ids[row_id] = tenant
+    assert set(seen_ids) == set(range(15))
+    # 5 tenants × 3 rows each with batch_size=2 -> 2 writes per tenant = 10 writes total.
+    assert len(calls) == 10

@@ -1,9 +1,12 @@
 """Wrapper around the TurboPuffer vector database over VectorDB"""
 
 import base64
+import concurrent.futures
 import logging
 import os
+import threading
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from json import dumps, loads
 from typing import Any
@@ -33,6 +36,7 @@ WARM_CACHE_POLL_INTERVAL = 5
 WARM_CACHE_TIMEOUT = 45 * 60
 PINNING_POLL_INTERVAL = 10
 PINNING_TIMEOUT = 45 * 60
+MULTITENANT_IO_WORKERS = 16
 
 
 def namespace_metadata_request(
@@ -117,6 +121,7 @@ def wait_for_namespace_pinning(
 
 
 class TurboPuffer(VectorDB):
+    prefers_tenant_grouped_insert: bool = True
     supported_filter_types: list[FilterOp] = [
         FilterOp.NonFilter,
         FilterOp.NumGE,
@@ -141,6 +146,7 @@ class TurboPuffer(VectorDB):
         self.multitenant_tenant_labels: list[str] = kwargs.get("multitenant_tenant_labels", [])
         self._multitenant_touched_tenants: set[str] = set()
         self._ns_cache = {}
+        self._lock = threading.Lock()
         self.pin_namespace = db_config.get("pin_namespace", False)
         self.pin_replicas = db_config.get("pin_replicas", 1)
         self.pin_timeout = db_config.get("pin_timeout", PINNING_TIMEOUT)
@@ -163,11 +169,14 @@ class TurboPuffer(VectorDB):
         if drop_old:
             tmp_client = self._create_client()
             if self.multitenant_tenant_labels:
-                for tenant in self.multitenant_tenant_labels:
+
+                def _delete_tenant(tenant: str) -> None:
                     try:
                         tmp_client.namespace(self._namespace_name_for_tenant(tenant)).delete_all()
                     except Exception as e:
                         log.warning(f"Failed to delete multitenant namespace {tenant}. Error: {e}")
+
+                self._run_parallel_targets(self.multitenant_tenant_labels, _delete_tenant)
             else:
                 log.info(f"Drop old. delete the namespace: {self.namespace}")
                 ns = tmp_client.namespace(self.namespace)
@@ -228,12 +237,14 @@ class TurboPuffer(VectorDB):
         state.pop("client", None)
         state.pop("ns", None)
         state.pop("_ns_cache", None)
+        state.pop("_lock", None)
         return state
 
     def __setstate__(self, state: dict):
         self.__dict__.update(state)
         self.client = self._create_client()
         self._ns_cache = {}
+        self._lock = threading.Lock()
         self.ns = None
 
     @classmethod
@@ -247,6 +258,7 @@ class TurboPuffer(VectorDB):
     def init(self):
         self.client = self._create_client()
         self._ns_cache = {}
+        self._lock = threading.Lock()
         self.ns = self.client.namespace(self.namespace)
         self._apply_namespace_pinning()
         yield
@@ -264,17 +276,42 @@ class TurboPuffer(VectorDB):
 
     def _namespace_for_tenant(self, tenant: str | None):
         name = self._namespace_name_for_tenant(tenant)
-        ns = self._ns_cache.get(name)
-        if ns is None:
-            ns = self.client.namespace(name)
-            self._ns_cache[name] = ns
-        return ns
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            ns = self._ns_cache.get(name)
+            if ns is None:
+                ns = self.client.namespace(name)
+                self._ns_cache[name] = ns
+            return ns
+        with lock:
+            ns = self._ns_cache.get(name)
+            if ns is None:
+                ns = self.client.namespace(name)
+                self._ns_cache[name] = ns
+            return ns
+
+    @staticmethod
+    def _run_parallel_targets(
+        targets: list[Any],
+        fn: Callable[[Any], None],
+        max_workers: int = MULTITENANT_IO_WORKERS,
+    ) -> None:
+        if len(targets) <= 1:
+            for target in targets:
+                fn(target)
+            return
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(targets))) as executor:
+            futures = [executor.submit(fn, target) for target in targets]
+            for future in futures:
+                future.result()
 
     def optimize(self, data_size: int | None = None):
         hint_targets = self._hint_read_only_targets()
         self._hint_read_only(hint_targets)
-        for tenant in hint_targets:
-            self._wait_for_index(self._namespace_for_tenant(tenant))
+        self._run_parallel_targets(
+            hint_targets,
+            lambda tenant: self._wait_for_index(self._namespace_for_tenant(tenant)),
+        )
         warmed_namespaces = self._warmup_target_namespaces()
         if not warmed_namespaces:
             log.info("TurboPuffer cache warmup skipped")
@@ -319,13 +356,16 @@ class TurboPuffer(VectorDB):
         is a reasonable completion proxy given the typical load-then-optimize
         sequencing.
         """
-        for tenant in targets:
+
+        def _hint_one(tenant: str | None) -> None:
             namespace = self._namespace_name_for_tenant(tenant)
             try:
                 response = namespace_hint_read_only_request(self.api_key, self.region, namespace, self.api_base_url)
                 log.info(f"TurboPuffer hint_read_only for {namespace}: {response}")
             except Exception as e:
                 log.warning(f"Failed to send TurboPuffer hint_read_only for {namespace}. Error: {e}")
+
+        self._run_parallel_targets(targets, _hint_one)
 
     @staticmethod
     def _wait_for_index(ns: Any, timeout: float = INDEX_TIMEOUT):
@@ -409,7 +449,12 @@ class TurboPuffer(VectorDB):
             inserted = 0
             successful_tenants: dict[str, int] = {}
             for tenant in sorted(set(tenant_labels_data)):
-                self._multitenant_touched_tenants.add(tenant)
+                lock = getattr(self, "_lock", None)
+                if lock is not None:
+                    with lock:
+                        self._multitenant_touched_tenants.add(tenant)
+                else:
+                    self._multitenant_touched_tenants.add(tenant)
                 idxs = [i for i, label in enumerate(tenant_labels_data) if label == tenant]
                 try:
                     upsert_columns = {
@@ -425,6 +470,9 @@ class TurboPuffer(VectorDB):
                         **({"schema": schema} if (schema := self._vector_schema()) else {}),
                     )
                 except Exception as e:
+                    if inserted == 0:
+                        log.warning(f"Failed to insert multitenant tenant={tenant}. Error: {e}")
+                        return 0, e
                     msg = (
                         "TurboPuffer multitenant insert failed for "
                         f"tenant={tenant} after writing {inserted} rows; "

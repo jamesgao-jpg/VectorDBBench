@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 log = logging.getLogger(__name__)
 DEFAULT_INSERT_BATCH_SIZE = config.DEFAULT_INSERT_BATCH_SIZE
+TENANT_GROUP_WINDOW_TARGET_BYTES = 4 * 1024 * 1024 * 1024
+TENANT_GROUP_READ_BATCH_MIN = 50_000
 
 
 class ExecutorBackend(StrEnum):
@@ -258,38 +260,162 @@ class ConcurrentInsertRunner:
             raise
         return total
 
+    def _uses_tenant_grouped_insert(self) -> bool:
+        return (
+            getattr(self, "workload_kind", WorkloadKind.VECTOR) == WorkloadKind.VECTOR
+            and self.tenant_case is not None
+            and getattr(self.tenant_case, "is_multitenant", False)
+            and getattr(self.db, "prefers_tenant_grouped_insert", False)
+            and self.duration is None
+        )
+
+    def _tenant_window_size(self, tenant_count: int) -> int:
+        if tenant_count <= 1:
+            return max(tenant_count, 1)
+        data = getattr(self.dataset, "data", None)
+        dataset_size = getattr(data, "size", 0) or 0
+        dim = getattr(data, "dim", 0) or 0
+        if dataset_size <= 0 or dim <= 0:
+            return tenant_count
+        rows_per_tenant = max(1, (dataset_size + tenant_count - 1) // tenant_count)
+        bytes_per_tenant = rows_per_tenant * dim * 4
+        return max(1, min(tenant_count, TENANT_GROUP_WINDOW_TARGET_BYTES // max(bytes_per_tenant, 1)))
+
+    def _collect_tenant_window(self, window_set: set[str], read_batch_size: int) -> dict[str, list[dict]]:
+        needs_labels = self.filters.type == FilterOp.StrEqual or self.with_scalar_labels
+        label_field = self.filters.label_field if self.filters.type == FilterOp.StrEqual else "labels"
+        range_field = self.filters.int_field if self.filters.type == FilterOp.NumRange else None
+        grouped: dict[str, list[dict]] = {}
+
+        for data_df in self.dataset.iter_batches(read_batch_size):
+            ids = data_df[self.dataset.data.train_id_field].tolist()
+            tenants = self.tenant_case.tenant_labels_for_ids(ids)
+            idxs_by_tenant: dict[str, list[int]] = {}
+            for idx, tenant in enumerate(tenants):
+                if tenant in window_set:
+                    idxs_by_tenant.setdefault(tenant, []).append(idx)
+            if not idxs_by_tenant:
+                continue
+
+            raw_embs = data_df[self.dataset.data.train_vector_field]
+            all_labels = None
+            if needs_labels:
+                if self.dataset.data.scalar_labels_file_separated:
+                    all_labels = self.dataset.scalar_labels[label_field][ids].to_list()
+                else:
+                    all_labels = data_df[label_field].tolist()
+            all_int_vals = self.dataset.scalar_labels[range_field][ids].to_list() if range_field is not None else None
+
+            for tenant, idxs in idxs_by_tenant.items():
+                emb_np = np.asarray(np.stack(raw_embs.iloc[idxs]), dtype=np.float32)
+                grouped.setdefault(tenant, []).append(
+                    {
+                        "metadata": [ids[i] for i in idxs],
+                        "embeddings": emb_np,
+                        "labels": [all_labels[i] for i in idxs] if all_labels is not None else None,
+                        "int_vals": [all_int_vals[i] for i in idxs] if all_int_vals is not None else None,
+                    }
+                )
+        return grouped
+
+    def _insert_single_tenant_chunks(self, tenant: str, chunks: list[dict]) -> int:
+        metadata = [row_id for chunk in chunks for row_id in chunk["metadata"]]
+        emb_np = chunks[0]["embeddings"] if len(chunks) == 1 else np.concatenate([c["embeddings"] for c in chunks])
+        if self.normalize:
+            emb_np = emb_np / np.linalg.norm(emb_np, axis=1)[:, np.newaxis]
+        labels = [label for chunk in chunks for label in chunk["labels"]] if chunks[0]["labels"] is not None else None
+        range_field = self.filters.int_field if self.filters.type == FilterOp.NumRange else None
+        int_vals = (
+            [val for chunk in chunks for val in chunk["int_vals"]]
+            if range_field is not None and chunks[0]["int_vals"] is not None
+            else None
+        )
+
+        total = 0
+        for offset in range(0, len(metadata), self.batch_size):
+            end = offset + self.batch_size
+            batch_meta = metadata[offset:end]
+            insert_kwargs = {
+                "embeddings": emb_np[offset:end].tolist(),
+                "metadata": batch_meta,
+                "labels_data": labels[offset:end] if labels is not None else None,
+                "tenant_labels_data": [tenant] * len(batch_meta),
+            }
+            if range_field is not None and int_vals is not None:
+                insert_kwargs["int_data"] = {range_field: int_vals[offset:end]}
+            total += self._worker_insert(**insert_kwargs)
+        return total
+
+    def _insert_tenant_grouped(self) -> int:
+        tenant_labels = self.tenant_case.tenant_labels()
+        window_size = self._tenant_window_size(len(tenant_labels))
+        read_batch_size = max(self.batch_size, TENANT_GROUP_READ_BATCH_MIN)
+        total = 0
+
+        for start_idx in range(0, len(tenant_labels), window_size):
+            window_tenants = tenant_labels[start_idx : start_idx + window_size]
+            grouped = self._collect_tenant_window(set(window_tenants), read_batch_size)
+            if not grouped:
+                continue
+            log.info(
+                "Inserting grouped multitenant window tenants=%s..%s (%s active tenants, max_workers=%s)",
+                window_tenants[0],
+                window_tenants[-1],
+                len(grouped),
+                self.max_workers,
+            )
+            with self._create_executor() as executor:
+                for tenant in window_tenants:
+                    chunks = grouped.pop(tenant, None)
+                    if chunks:
+                        executor.submit(self._insert_single_tenant_chunks, tenant, chunks)
+                batch_results = executor.wait_all()
+            errors = [r.error for r in batch_results if r.error is not None]
+            if errors:
+                for err in errors:
+                    log.warning(f"Batch insert error: {err}")
+                raise errors[0]
+            total += sum(r.value for r in batch_results)
+        return total
+
     def task(self) -> int:
         """Insert entire dataset using concurrent executor. Runs in subprocess."""
         count = 0
         self._iter_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._deadline = None if self.duration is None else time.perf_counter() + self.duration
-        self._dataset_iter = self.dataset.iter_batches(self.batch_size)
-        if getattr(self, "workload_kind", WorkloadKind.VECTOR) == WorkloadKind.FULL_TEXT:
-            # Prime lazy ir_datasets document preparation before timed backend inserts.
-            self._prefetched_fts_batch = next(self._dataset_iter, None)
+        use_tenant_grouped = self._uses_tenant_grouped_insert()
+        if not use_tenant_grouped:
+            self._dataset_iter = self.dataset.iter_batches(self.batch_size)
+            if getattr(self, "workload_kind", WorkloadKind.VECTOR) == WorkloadKind.FULL_TEXT:
+                # Prime lazy ir_datasets document preparation before timed backend inserts.
+                self._prefetched_fts_batch = next(self._dataset_iter, None)
 
         with self.db.init():
             log.info(
                 f"({mp.current_process().name:16}) Start concurrent insert, "
-                f"batch_size={self.batch_size}, max_workers={self.max_workers}, workload={self.workload_kind}"
+                f"batch_size={self.batch_size}, max_workers={self.max_workers}, "
+                f"workload={self.workload_kind}, tenant_grouped={use_tenant_grouped}"
             )
             start = time.perf_counter()
 
-            with self._create_executor() as executor:
-                for _ in range(self.max_workers):
-                    executor.submit(self._worker_loop)
+            if use_tenant_grouped:
+                count = self._insert_tenant_grouped()
+            else:
+                with self._create_executor() as executor:
+                    for _ in range(self.max_workers):
+                        executor.submit(self._worker_loop)
 
-                batch_results = executor.wait_all()
+                    batch_results = executor.wait_all()
 
-            # Log all errors, then raise the first one
-            errors = [r.error for r in batch_results if r.error is not None]
-            if errors:
-                for err in errors:
-                    log.warning(f"Batch insert error: {err}")
-                raise errors[0]
+                # Log all errors, then raise the first one
+                errors = [r.error for r in batch_results if r.error is not None]
+                if errors:
+                    for err in errors:
+                        log.warning(f"Batch insert error: {err}")
+                    raise errors[0]
 
-            count = sum(r.value for r in batch_results)
+                count = sum(r.value for r in batch_results)
 
             log.info(
                 f"({mp.current_process().name:16}) Finish concurrent insert, "

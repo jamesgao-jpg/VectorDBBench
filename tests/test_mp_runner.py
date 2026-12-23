@@ -72,3 +72,36 @@ def test_search_qps_uses_latest_worker_finish_excluding_result_processing(
     assert (max_qps, concurrencies, qps) == (25.0, [2], [25.0])
     assert "End search in concurrency 2: dur=120.0s, total_count=3000, qps=25.0" in caplog.messages
     assert "Result processing in concurrency 2: dur=30.0s" in caplog.messages
+
+
+def test_mp_runner_merges_worker_search_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    merged_inputs = []
+
+    db = SimpleNamespace(
+        supports_payload_profile=lambda _profile: True,
+        merge_search_telemetry=lambda samples: merged_inputs.append(samples)
+        or {
+            "cache_temperature": "hot",
+            "cache_hit_ratio": 1.0,
+            "query_count": sum(s["query_count"] for s in samples),
+        },
+    )
+    runner = mp_runner.MultiProcessingSearchRunner(db, [[0.0]], concurrencies=[2], duration=15)
+    clock = SimpleNamespace(now=10.0)
+    monkeypatch.setattr(mp_runner, "time", SimpleNamespace(perf_counter=lambda: clock.now))
+
+    cond = MagicMock()
+    manager = SimpleNamespace(Queue=lambda: SimpleNamespace(qsize=lambda: 2), Condition=lambda: cond)
+    monkeypatch.setattr(mp_runner.mp, "Manager", lambda: nullcontext(manager))
+
+    executor = MagicMock()
+    executor.submit.side_effect = [
+        SimpleNamespace(result=lambda: (100, 10.0, [0.01], 20.0, {"query_count": 100})),
+        SimpleNamespace(result=lambda: (150, 10.0, [0.02], 20.0, {"query_count": 150})),
+    ]
+    monkeypatch.setattr(mp_runner.concurrent.futures, "ProcessPoolExecutor", lambda **_kwargs: nullcontext(executor))
+
+    max_qps, *_ = runner.run()
+    assert max_qps == 25.0
+    assert len(merged_inputs) == 1
+    assert runner.last_search_telemetry == [{"cache_temperature": "hot", "cache_hit_ratio": 1.0, "query_count": 250}]

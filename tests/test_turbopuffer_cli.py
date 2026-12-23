@@ -699,3 +699,192 @@ def test_turbopuffer_index_config_vector_bytes_per_dim() -> None:
 
     assert TurboPufferIndexConfig(vector_type="f32").vector_bytes_per_dim == 4
     assert TurboPufferIndexConfig(vector_type="f16").vector_bytes_per_dim == 2
+
+
+def test_turbopuffer_collects_and_merges_per_query_cache_telemetry() -> None:
+    responses = iter(
+        [
+            b'{"rows": [{"id": 1}], "performance": {"cache_temperature": "warm", "cache_hit_ratio": 0.5}}',
+            b'{"rows": [{"id": 2}], "performance": {"cache_temperature": "hot", "cache_hit_ratio": 1.0}}',
+            b'{"rows": [{"id": 3}], "performance": {"cache_temperature": "hot", "cache_hit_ratio": 1.0}}',
+        ]
+    )
+
+    class FakeNamespace:
+        def __init__(self):
+            self.with_raw_response = SimpleNamespace(query=self._raw_query)
+
+        def _raw_query(self, **_kwargs):
+            return SimpleNamespace(http_response=SimpleNamespace(content=next(responses)))
+
+    db = object.__new__(TurboPuffer)
+    db.namespace = "laion100m"
+    db.consistency_level = "eventual"
+    db.expr = None
+    db._vector_field = "vector"
+    db._scalar_payload_label_field = "label"
+    db.multitenant_namespace_prefix = "mt_"
+    db._ns_cache = {"laion100m": FakeNamespace()}
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(metric_type=MetricType.L2)
+    db.reset_search_telemetry()
+
+    assert db.search_embedding([0.1, 0.2], k=10) == [1]
+    assert db.search_embedding([0.1, 0.2], k=10) == [2]
+    worker_a = db.collect_search_telemetry()
+    assert worker_a is not None
+
+    db.reset_search_telemetry()
+    assert db.search_embedding([0.1, 0.2], k=10) == [3]
+    worker_b = db.collect_search_telemetry()
+    assert worker_b is not None
+
+    merged_mixed = TurboPuffer.merge_search_telemetry([worker_a, worker_b])
+    assert merged_mixed == {
+        "cache_temperature": "mixed",
+        "cache_hit_ratio": round(2.5 / 3, 6),
+        "cache_hit_ratio_min": 0.5,
+        "cache_hit_ratio_max": 1.0,
+        "cache_temperature_counts": {"warm": 1, "hot": 2},
+        "query_count": 3,
+        "source": "measured_per_query",
+    }
+    merged_hot = TurboPuffer.merge_search_telemetry([worker_b])
+    assert merged_hot["cache_temperature"] == "hot"
+    assert merged_hot["cache_hit_ratio"] == 1.0
+    assert merged_hot["cache_hit_ratio_min"] == 1.0
+
+
+def test_case_runner_records_turbopuffer_cache_telemetry_in_additional_parameters(monkeypatch: MonkeyPatch) -> None:
+    from contextlib import contextmanager
+
+    from vectordb_bench.backend.cases import CloudPayloadSearchCase
+    from vectordb_bench.backend.clients import DB
+    from vectordb_bench.backend.clients.api import EmptyDBCaseConfig, VectorDB
+    from vectordb_bench.backend.data_source import DatasetSource
+    from vectordb_bench.backend.task_runner import CaseRunner, RunningStatus
+    from vectordb_bench.models import CaseConfig, CaseType, TaskConfig, TaskStage
+
+    class TelemetryDB(VectorDB):
+        search_telemetry_key = "turbopuffer_cache"
+
+        def __init__(self):
+            pass
+
+        @contextmanager
+        def init(self):
+            yield
+
+        def insert_embeddings(self, embeddings, metadata, labels_data=None, **kwargs):
+            return len(embeddings), None
+
+        def search_embedding(self, query, k=100, timeout=None):
+            return []
+
+        def optimize(self, data_size=None):
+            pass
+
+    task = TaskConfig(
+        db=DB.Test,
+        db_config=DB.Test.config_cls(),
+        db_case_config=EmptyDBCaseConfig(),
+        case_config=CaseConfig(case_id=CaseType.CloudPayloadSearchCase),
+        stages=[TaskStage.SEARCH_CONCURRENT, TaskStage.SEARCH_SERIAL],
+    )
+    runner = CaseRunner(
+        run_id="run-tel",
+        config=task,
+        ca=CloudPayloadSearchCase(),
+        status=RunningStatus.PENDING,
+        dataset_source=DatasetSource.S3,
+    )
+    runner.db = TelemetryDB()
+    runner.search_runner = SimpleNamespace(
+        last_search_telemetry=[
+            {
+                "cache_temperature": "warm",
+                "cache_hit_ratio": 0.9,
+                "cache_hit_ratio_min": 0.5,
+                "cache_hit_ratio_max": 1.0,
+                "cache_temperature_counts": {"warm": 10},
+                "query_count": 10,
+                "source": "measured_per_query",
+            },
+            {
+                "cache_temperature": "hot",
+                "cache_hit_ratio": 1.0,
+                "cache_hit_ratio_min": 1.0,
+                "cache_hit_ratio_max": 1.0,
+                "cache_temperature_counts": {"hot": 20},
+                "query_count": 20,
+                "source": "measured_per_query",
+            },
+        ]
+    )
+    runner.serial_search_runner = SimpleNamespace(
+        last_search_telemetry={
+            "cache_temperature": "hot",
+            "cache_hit_ratio": 1.0,
+            "cache_hit_ratio_min": 1.0,
+            "cache_hit_ratio_max": 1.0,
+            "cache_temperature_counts": {"hot": 5},
+            "query_count": 5,
+            "source": "measured_per_query",
+        }
+    )
+    monkeypatch.setattr(runner, "_init_search_runners", lambda: None)
+    monkeypatch.setattr(
+        runner,
+        "_conc_search",
+        lambda: (3000.0, [80, 80], [2600.0, 3000.0], [0.2, 0.1], [0.1, 0.05], [0.05, 0.03], [0.02, 0.01]),
+    )
+    monkeypatch.setattr(runner, "_serial_search", lambda: (0.91, 0.91, 0.02, 0.015, 0.01, {}, {}))
+
+    metric = runner._run_perf_case(drop_old=False)
+    tc = metric.additional_parameters["turbopuffer_cache"]
+    assert tc["cache_temperature"] == "hot"
+    assert tc["cache_hit_ratio"] == 1.0
+    assert len(tc["concurrent_windows"]) == 2
+    assert tc["concurrent_windows"][0]["cache_temperature"] == "warm"
+    assert tc["concurrent_windows"][1]["qps"] == 3000.0
+    assert tc["serial"]["query_count"] == 5
+
+
+def test_serial_search_runner_captures_turbopuffer_cache_telemetry() -> None:
+    from contextlib import contextmanager
+
+    from vectordb_bench.backend.runner.serial_runner import SerialSearchRunner
+
+    class FakeNamespace:
+        def __init__(self):
+            self.with_raw_response = SimpleNamespace(query=self._raw_query)
+
+        def _raw_query(self, **_kwargs):
+            return SimpleNamespace(
+                http_response=SimpleNamespace(
+                    content=b'{"rows": [{"id": 1}], "performance": {"cache_temperature": "hot", "cache_hit_ratio": 1.0}}'
+                )
+            )
+
+    db = object.__new__(TurboPuffer)
+    db.namespace = "laion100m"
+    db.consistency_level = "eventual"
+    db.expr = None
+    db._vector_field = "vector"
+    db._scalar_payload_label_field = "label"
+    db.multitenant_namespace_prefix = "mt_"
+    db._ns_cache = {"laion100m": FakeNamespace()}
+    db.db_case_config = turbopuffer_client.TurboPufferIndexConfig(metric_type=MetricType.L2)
+    db.init = contextmanager(lambda: (yield))
+    db.prepare_filter = lambda _f: None
+
+    runner = SerialSearchRunner(db=db, test_data=[[0.1, 0.2]], ground_truth=[[1]], k=1)
+    _res, telemetry = runner._search_with_telemetry((runner.test_data, runner.ground_truth))
+    assert telemetry == {
+        "cache_temperature": "hot",
+        "cache_hit_ratio": 1.0,
+        "cache_hit_ratio_min": 1.0,
+        "cache_hit_ratio_max": 1.0,
+        "cache_temperature_counts": {"hot": 1},
+        "query_count": 1,
+        "source": "measured_per_query",
+    }

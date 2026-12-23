@@ -193,6 +193,25 @@ class MultiProcessingSearchRunner:
 
         return (count, total_dur, latencies, finished_at)
 
+    def _search_with_telemetry(
+        self,
+        test_data: list[list[float]],
+        q: mp.Queue,
+        cond: mp.Condition,
+    ) -> tuple[int, float, list[float], float, dict | None]:
+        reset = getattr(self.db, "reset_search_telemetry", None)
+        if callable(reset):
+            reset()
+        count, total_dur, latencies, finished_at = self._search_with_finish_time(test_data, q, cond)
+        collect = getattr(self.db, "collect_search_telemetry", None)
+        telemetry = collect() if callable(collect) else None
+        return (count, total_dur, latencies, finished_at, telemetry)
+
+    def _merge_worker_telemetry(self, worker_results: list[tuple]) -> dict | None:
+        raw_telemetry = [res[4] for res in worker_results if len(res) > 4 and res[4]]
+        merge = getattr(self.db, "merge_search_telemetry", None)
+        return merge(raw_telemetry) if raw_telemetry and callable(merge) else None
+
     @staticmethod
     def get_mp_context():
         mp_start_method = "spawn"
@@ -207,6 +226,8 @@ class MultiProcessingSearchRunner:
         conc_latency_p95_list = []
         conc_latency_avg_list = []
         conc_latency_p50_list = []
+        conc_telemetry_list = []
+        self.last_search_telemetry: list[dict | None] = []
         try:
             for conc in self.concurrencies:
                 with mp.Manager() as m:
@@ -217,7 +238,7 @@ class MultiProcessingSearchRunner:
                     ) as executor:
                         log.info(f"Start search {self.duration}s in concurrency {conc}, filters: {self.filters}")
                         future_iter = [
-                            executor.submit(self._search_with_finish_time, self.test_data, q, cond) for i in range(conc)
+                            executor.submit(self._search_with_telemetry, self.test_data, q, cond) for i in range(conc)
                         ]
                         # Sync all processes
                         self._wait_for_queue_fill(q, size=conc)
@@ -227,13 +248,15 @@ class MultiProcessingSearchRunner:
                             log.info(f"Syncing all process and start concurrency search, concurrency={conc}")
 
                         start = time.perf_counter()
-                        all_count = sum([r.result()[0] for r in future_iter])
+                        worker_results = [r.result() for r in future_iter]
+                        all_count = sum(res[0] for res in worker_results)
                         # The workers stop their clocks before returning their results.
-                        finished_at = max(r.result()[3] for r in future_iter)
+                        finished_at = max(res[3] for res in worker_results)
                         cost = finished_at - start
-                        latencies = sum([r.result()[2] for r in future_iter], start=[])
+                        latencies = sum((res[2] for res in worker_results), start=[])
                         latency_p99, latency_p95, latency_p50, latency_avg = self._latency_summary(latencies)
                         result_processing_dur = time.perf_counter() - finished_at
+                        conc_telemetry_list.append(self._merge_worker_telemetry(worker_results))
 
                         qps = round(all_count / cost, 4)
                         conc_num_list.append(conc)
@@ -248,6 +271,8 @@ class MultiProcessingSearchRunner:
                 if qps > max_qps:
                     max_qps = qps
                     log.info(f"Update largest qps with concurrency {conc}: current max_qps={max_qps}")
+            if any(t is not None for t in conc_telemetry_list):
+                self.last_search_telemetry = conc_telemetry_list
         except Exception as e:
             log.warning(
                 f"Fail to search, concurrencies: {self.concurrencies}, max_qps before failure={max_qps}, reason={e}"

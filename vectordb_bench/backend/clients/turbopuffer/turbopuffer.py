@@ -122,6 +122,7 @@ def wait_for_namespace_pinning(
 
 class TurboPuffer(VectorDB):
     prefers_tenant_grouped_insert: bool = True
+    search_telemetry_key: str = "turbopuffer_cache"
     supported_filter_types: list[FilterOp] = [
         FilterOp.NonFilter,
         FilterOp.NumGE,
@@ -165,6 +166,7 @@ class TurboPuffer(VectorDB):
 
         self.with_scalar_labels = with_scalar_labels
         self.expr = None
+        self._cache_telemetry = self._empty_cache_telemetry()
 
         if drop_old:
             tmp_client = self._create_client()
@@ -238,6 +240,7 @@ class TurboPuffer(VectorDB):
         state.pop("ns", None)
         state.pop("_ns_cache", None)
         state.pop("_lock", None)
+        state.pop("_cache_telemetry", None)
         return state
 
     def __setstate__(self, state: dict):
@@ -246,6 +249,104 @@ class TurboPuffer(VectorDB):
         self._ns_cache = {}
         self._lock = threading.Lock()
         self.ns = None
+        self._cache_telemetry = self._empty_cache_telemetry()
+
+    @staticmethod
+    def _empty_cache_telemetry() -> dict:
+        return {
+            "query_count": 0,
+            "cache_temperature_counts": {},
+            "cache_hit_ratio_sum": 0.0,
+            "cache_hit_ratio_count": 0,
+            "cache_hit_ratio_min": None,
+            "cache_hit_ratio_max": None,
+        }
+
+    def reset_search_telemetry(self) -> None:
+        self._cache_telemetry = self._empty_cache_telemetry()
+
+    def _record_query_performance(self, perf: object | None) -> None:
+        if perf is None:
+            return
+        if isinstance(perf, dict):
+            temp = perf.get("cache_temperature")
+            hit = perf.get("cache_hit_ratio")
+        else:
+            temp = getattr(perf, "cache_temperature", None)
+            hit = getattr(perf, "cache_hit_ratio", None)
+        if temp is None and hit is None:
+            return
+        state = getattr(self, "_cache_telemetry", None)
+        if state is None:
+            state = self._empty_cache_telemetry()
+            self._cache_telemetry = state
+        state["query_count"] += 1
+        if isinstance(temp, str) and temp:
+            counts = state["cache_temperature_counts"]
+            counts[temp] = counts.get(temp, 0) + 1
+        if isinstance(hit, int | float) and not isinstance(hit, bool):
+            val = float(hit)
+            state["cache_hit_ratio_sum"] += val
+            state["cache_hit_ratio_count"] += 1
+            cur_min = state["cache_hit_ratio_min"]
+            cur_max = state["cache_hit_ratio_max"]
+            state["cache_hit_ratio_min"] = val if cur_min is None else min(cur_min, val)
+            state["cache_hit_ratio_max"] = val if cur_max is None else max(cur_max, val)
+
+    def collect_search_telemetry(self) -> dict | None:
+        state = getattr(self, "_cache_telemetry", None)
+        if not state or state["query_count"] == 0:
+            return None
+        return {
+            "query_count": state["query_count"],
+            "cache_temperature_counts": dict(state["cache_temperature_counts"]),
+            "cache_hit_ratio_sum": state["cache_hit_ratio_sum"],
+            "cache_hit_ratio_count": state["cache_hit_ratio_count"],
+            "cache_hit_ratio_min": state["cache_hit_ratio_min"],
+            "cache_hit_ratio_max": state["cache_hit_ratio_max"],
+        }
+
+    @classmethod
+    def merge_search_telemetry(cls, samples: list[dict]) -> dict | None:
+        total_queries = 0
+        temp_counts: dict[str, int] = {}
+        hit_sum = 0.0
+        hit_count = 0
+        hit_min: float | None = None
+        hit_max: float | None = None
+        for sample in samples:
+            if not sample:
+                continue
+            total_queries += int(sample.get("query_count", 0))
+            for temp, cnt in (sample.get("cache_temperature_counts") or {}).items():
+                temp_counts[temp] = temp_counts.get(temp, 0) + int(cnt)
+            s_hit_cnt = int(sample.get("cache_hit_ratio_count", 0))
+            if s_hit_cnt > 0:
+                hit_sum += float(sample.get("cache_hit_ratio_sum", 0.0))
+                hit_count += s_hit_cnt
+                s_min = sample.get("cache_hit_ratio_min")
+                s_max = sample.get("cache_hit_ratio_max")
+                if s_min is not None:
+                    hit_min = float(s_min) if hit_min is None else min(hit_min, float(s_min))
+                if s_max is not None:
+                    hit_max = float(s_max) if hit_max is None else max(hit_max, float(s_max))
+        if total_queries == 0:
+            return None
+        if len(temp_counts) == 1:
+            temperature: str | None = next(iter(temp_counts))
+        elif len(temp_counts) > 1:
+            temperature = "mixed"
+        else:
+            temperature = None
+        return {
+            "cache_temperature": temperature,
+            "cache_hit_ratio": round(hit_sum / hit_count, 6) if hit_count else None,
+            "cache_hit_ratio_min": round(hit_min, 6) if hit_min is not None else None,
+            "cache_hit_ratio_max": round(hit_max, 6) if hit_max is not None else None,
+            "cache_temperature_counts": temp_counts,
+            "query_count": total_queries,
+            "source": "measured_per_query",
+        }
 
     @classmethod
     def supports_full_text_search(cls) -> bool:
@@ -656,7 +757,9 @@ class TurboPuffer(VectorDB):
             query_kwargs["extra_body"] = {"__debug_settings": {"probes_min": n, "probes_max": n}}
 
         raw = self._namespace_for_tenant(tenant).with_raw_response.query(**query_kwargs)
-        rows = orjson.loads(raw.http_response.content).get("rows")
+        body = orjson.loads(raw.http_response.content)
+        self._record_query_performance(body.get("performance"))
+        rows = body.get("rows")
         return [int(row["id"]) for row in rows] if rows else []
 
     def search_documents(
@@ -683,6 +786,7 @@ class TurboPuffer(VectorDB):
         if payload_profile == PayloadProfile.TEXT:
             query_kwargs["include_attributes"] = [self._text_field]
         res = self.ns.query(**query_kwargs)
+        self._record_query_performance(getattr(res, "performance", None))
         rows = getattr(res, "rows", None) or []
         return [str(row.id) for row in rows if getattr(row, "id", None) is not None]
 

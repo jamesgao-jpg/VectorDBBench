@@ -172,11 +172,9 @@ class SerialSearchRunner:
             msg = f"{self.db.name} does not support document payload_profile={self.payload_profile.value}"
             raise NotImplementedError(msg)
 
-        if isinstance(test_data[0], np.ndarray):
-            self.test_data = [query.tolist() for query in test_data]
-        else:
-            self.test_data = test_data
+        self.test_data = [query.tolist() for query in test_data] if isinstance(test_data[0], np.ndarray) else test_data
         self.ground_truth = ground_truth
+        self.last_search_telemetry: dict | None = None
 
     def _search_embedding(self, emb: list[float], tenant: str | None = None) -> list[int]:
         if tenant is None:
@@ -342,10 +340,22 @@ class SerialSearchRunner:
         )
         return (avg_recall, avg_ndcg, p99, p95, p50, avg_recall_at, recall_stats)
 
+    def _search_with_telemetry(self, args: tuple[list, object]) -> tuple[tuple, dict | None]:
+        reset = getattr(self.db, "reset_search_telemetry", None)
+        if callable(reset):
+            reset()
+        res = self.search(args)
+        collect = getattr(self.db, "collect_search_telemetry", None)
+        raw = collect() if callable(collect) else None
+        merge = getattr(self.db, "merge_search_telemetry", None)
+        telemetry = merge([raw]) if raw and callable(merge) else raw
+        return res, telemetry
+
     def _run_in_subprocess(self) -> tuple:
         with concurrent.futures.ProcessPoolExecutor(max_workers=1) as executor:
-            future = executor.submit(self.search, (self.test_data, self.ground_truth))
-            return future.result()
+            future = executor.submit(self._search_with_telemetry, (self.test_data, self.ground_truth))
+            res, self.last_search_telemetry = future.result()
+            return res
 
     @utils.time_it
     def run(self) -> tuple[float, ...]:

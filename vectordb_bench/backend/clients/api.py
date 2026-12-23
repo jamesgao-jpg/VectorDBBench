@@ -418,3 +418,15 @@ class VectorDB(ABC):
         Optimize's execution time is limited, the limited time is based on cases.
         """
         raise NotImplementedError
+
+    def reset_search_telemetry(self) -> None:  # noqa: B027
+        """Reset any per-worker search telemetry collected during a search stage."""
+
+    def collect_search_telemetry(self) -> dict | None:
+        """Return backend-specific search telemetry collected since reset, if any."""
+        return None
+
+    @classmethod
+    def merge_search_telemetry(cls, samples: list[dict]) -> dict | None:
+        """Merge per-worker search telemetry samples into one window summary."""
+        return None

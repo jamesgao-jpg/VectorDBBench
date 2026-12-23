@@ -465,6 +465,7 @@ class CaseRunner(BaseModel):
                     for name, value in recall_stats.items():
                         setattr(m, name, value)
             self._record_filter_metadata(m)
+            self._record_search_telemetry(m)
             gt_data = getattr(self.ca.dataset, "gt_data", None)
             if gt_data is not None and hasattr(gt_data, "path"):
                 m.additional_parameters["ground_truth"] = {
@@ -662,6 +663,40 @@ class CaseRunner(BaseModel):
             raise e from None
         finally:
             self.stop()
+
+    def _record_search_telemetry(self, m: Metric) -> None:
+        conc_tel = getattr(self.search_runner, "last_search_telemetry", None) if self.search_runner else None
+        serial_tel = (
+            getattr(self.serial_search_runner, "last_search_telemetry", None) if self.serial_search_runner else None
+        )
+        has_conc = bool(conc_tel and any(t is not None for t in conc_tel))
+        if not has_conc and not serial_tel:
+            return
+
+        summary = None
+        windows = []
+        if has_conc:
+            best_idx = None
+            for idx, (conc, qps, tel) in enumerate(zip(m.conc_num_list, m.conc_qps_list, conc_tel, strict=False)):
+                if tel is None:
+                    continue
+                windows.append({"concurrency": conc, "qps": qps, **tel})
+                if qps == m.qps and best_idx is None:
+                    best_idx = idx
+            if best_idx is not None and conc_tel[best_idx] is not None:
+                summary = dict(conc_tel[best_idx])
+            else:
+                summary = dict(next(t for t in reversed(conc_tel) if t is not None))
+        elif serial_tel:
+            summary = dict(serial_tel)
+
+        payload = dict(summary or {})
+        if windows:
+            payload["concurrent_windows"] = windows
+        if serial_tel:
+            payload["serial"] = dict(serial_tel)
+        key = getattr(self.db, "search_telemetry_key", "search_telemetry")
+        m.additional_parameters[key] = payload
 
     def _prepare_search(self, *, drop_old: bool = False) -> None:
         if drop_old and TaskStage.LOAD in self.config.stages:

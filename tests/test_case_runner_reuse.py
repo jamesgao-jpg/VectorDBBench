@@ -1,3 +1,4 @@
+import threading
 from unittest.mock import Mock
 
 import pytest
@@ -8,6 +9,7 @@ from vectordb_bench.backend.clients import DB
 from vectordb_bench.backend.clients.api import EmptyDBCaseConfig, MetricType
 from vectordb_bench.backend.clients.doris.config import DorisCaseConfig, DorisConfig
 from vectordb_bench.backend.clients.pinecone.config import PineconeConfig
+from vectordb_bench.backend.clients.test.test import Test as TestDB
 from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferConfig, TurboPufferIndexConfig
 from vectordb_bench.backend.clients.zilliz_cloud.config import AutoIndexConfig, ZillizCloudConfig
 from vectordb_bench.backend.data_source import DatasetSource
@@ -218,3 +220,24 @@ def test_search_only_runner_does_not_suppress_later_full_load(monkeypatch):
     )
 
     assert calls == [False, True]
+
+
+class _UnpicklableOptimizeError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self._lock = threading.RLock()
+
+
+class _FailingOptimizeDB(TestDB):
+    def optimize(self, data_size: int | None = None) -> None:
+        del data_size
+        message = "simulated rpc failure"
+        raise _UnpicklableOptimizeError(message)
+
+
+def test_case_runner_optimize_wraps_unpicklable_error():
+    runner = make_runner(db=DB.Test)
+    runner.db = _FailingOptimizeDB(dim=4, db_config={}, db_case_config=EmptyDBCaseConfig())
+
+    with pytest.raises(RuntimeError, match="_UnpicklableOptimizeError: simulated rpc failure"):
+        runner._optimize()

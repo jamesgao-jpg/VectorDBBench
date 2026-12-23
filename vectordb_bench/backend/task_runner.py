@@ -1,6 +1,7 @@
 import concurrent
 import hashlib
 import logging
+import pickle
 import re
 import time
 import traceback
@@ -665,8 +666,19 @@ class CaseRunner(BaseModel):
 
     @utils.time_it
     def _optimize_task(self) -> None:
-        with self.db.init():
-            self.db.optimize(data_size=self.ca.dataset.data.size)
+        unpicklable_error: str | None = None
+        try:
+            with self.db.init():
+                self.db.optimize(data_size=self.ca.dataset.data.size)
+        except Exception as e:
+            try:
+                pickle.dumps(e)
+            except Exception:
+                unpicklable_error = f"{type(e).__name__}: {e}"
+            else:
+                raise
+        if unpicklable_error is not None:
+            raise RuntimeError(unpicklable_error)
 
     def _optimize(self) -> float:
         if self.is_fts:

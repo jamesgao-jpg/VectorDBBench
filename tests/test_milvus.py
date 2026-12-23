@@ -709,12 +709,45 @@ class TestMilvusOptimize:
 
         milvus.client.refresh_load.assert_called_once_with("test_collection")
 
+    def test_optimize_skips_callable_grpc_permission_denied(self):
+        error = RuntimeError("permission denied")
+        error.code = lambda: SimpleNamespace(name="PERMISSION_DENIED")
+        milvus = self._milvus(compact_side_effect=error)
+
+        milvus._optimize()
+
+        milvus.client.refresh_load.assert_called_once_with("test_collection")
+
+    def test_optimize_skips_zilliz_deny_api_error(self):
+        error = RuntimeError("deny api")
+        error.code = lambda: SimpleNamespace(name="INVALID_ARGUMENT")
+        error.details = lambda: (
+            "detail: it's a deny api, fullMethod:/milvus.proto.milvus.MilvusService/GetPersistentSegmentInfo"
+        )
+        milvus = self._milvus(compact_side_effect=error)
+
+        milvus._optimize()
+
+        milvus.client.refresh_load.assert_called_once_with("test_collection")
+
     def test_optimize_reraises_non_permission_error(self):
         error = RuntimeError("boom")
         error.code = SimpleNamespace(name="UNAVAILABLE")
         milvus = self._milvus(compact_side_effect=error)
 
         with pytest.raises(RuntimeError, match="boom") as exc_info:
+            milvus._optimize()
+
+        assert exc_info.value is error
+        milvus.client.refresh_load.assert_not_called()
+
+    def test_optimize_reraises_other_invalid_argument_error(self):
+        error = RuntimeError("collection not found")
+        error.code = lambda: SimpleNamespace(name="INVALID_ARGUMENT")
+        error.details = lambda: "collection not found"
+        milvus = self._milvus(compact_side_effect=error)
+
+        with pytest.raises(RuntimeError, match="collection not found") as exc_info:
             milvus._optimize()
 
         assert exc_info.value is error

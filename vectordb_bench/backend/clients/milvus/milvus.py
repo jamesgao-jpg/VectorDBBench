@@ -35,6 +35,16 @@ def _float32_to_bf16_bytes(vectors: Iterable[list[float]]) -> list[bytes]:
     return [row.tobytes() for row in bf16]
 
 
+def _is_compact_denied_error(exc: Exception) -> bool:
+    raw_code = getattr(exc, "code", None)
+    code = raw_code() if callable(raw_code) else raw_code
+    if getattr(code, "name", None) == "PERMISSION_DENIED":
+        return True
+    raw_details = getattr(exc, "details", None)
+    details = raw_details() if callable(raw_details) else str(exc)
+    return "it's a deny api" in str(details).lower()
+
+
 class Milvus(VectorDB):
     supports_batch_search = True
     supported_filter_types: list[FilterOp] = [
@@ -465,7 +475,7 @@ class Milvus(VectorDB):
                         log.info(f"{self.name} force merge compaction disabled; skipping.")
                 except Exception as e:
                     log.warning(f"{self.name} compact or list segments error: {e}")
-                    if getattr(getattr(e, "code", None), "name", None) == "PERMISSION_DENIED":
+                    if _is_compact_denied_error(e):
                         log.warning("Skip compact due to list segments or compact permission denied.")
                     else:
                         raise e from None

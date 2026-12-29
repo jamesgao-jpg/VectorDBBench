@@ -37,6 +37,7 @@ WARM_CACHE_TIMEOUT = 45 * 60
 PINNING_POLL_INTERVAL = 10
 PINNING_TIMEOUT = 45 * 60
 MULTITENANT_IO_WORKERS = 16
+MAX_TELEMETRY_LATENCY_SAMPLES = 10_000
 
 
 def namespace_metadata_request(
@@ -166,6 +167,7 @@ class TurboPuffer(VectorDB):
 
         self.with_scalar_labels = with_scalar_labels
         self.expr = None
+        self._cold_disable_cache_active = False
         self._cache_telemetry = self._empty_cache_telemetry()
 
         if drop_old:
@@ -240,6 +242,7 @@ class TurboPuffer(VectorDB):
         state.pop("ns", None)
         state.pop("_ns_cache", None)
         state.pop("_lock", None)
+        state.pop("_cold_disable_cache_active", None)
         state.pop("_cache_telemetry", None)
         return state
 
@@ -249,6 +252,7 @@ class TurboPuffer(VectorDB):
         self._ns_cache = {}
         self._lock = threading.Lock()
         self.ns = None
+        self._cold_disable_cache_active = False
         self._cache_telemetry = self._empty_cache_telemetry()
 
     @staticmethod
@@ -260,21 +264,51 @@ class TurboPuffer(VectorDB):
             "cache_hit_ratio_count": 0,
             "cache_hit_ratio_min": None,
             "cache_hit_ratio_max": None,
+            "server_total_ms": [],
+            "query_execution_ms": [],
+            "billable_logical_bytes_queried": 0,
+            "billable_query_count": 0,
         }
+
+    @staticmethod
+    def _get_field(obj: object | None, key: str) -> object | None:
+        if obj is None:
+            return None
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    @staticmethod
+    def _is_number(val: object) -> bool:
+        return isinstance(val, int | float) and not isinstance(val, bool)
+
+    @staticmethod
+    def _summarize_ms(values: list[float]) -> dict[str, float]:
+        return {
+            "first": round(float(values[0]), 3),
+            "p50": round(float(np.percentile(values, 50)), 3),
+            "p95": round(float(np.percentile(values, 95)), 3),
+            "p99": round(float(np.percentile(values, 99)), 3),
+            "max": round(float(max(values)), 3),
+            "avg": round(float(np.mean(values)), 3),
+        }
+
+    def prepare_cold_pass(self) -> None:
+        self._cold_disable_cache_active = bool(getattr(self.db_case_config, "cold_disable_cache", False))
+
+    def prepare_warm_pass(self) -> None:
+        self._cold_disable_cache_active = False
+        if bool(getattr(self.db_case_config, "cold_disable_cache", False)) and self.ns is not None:
+            self._warm_cache(self.ns)
 
     def reset_search_telemetry(self) -> None:
         self._cache_telemetry = self._empty_cache_telemetry()
 
-    def _record_query_performance(self, perf: object | None) -> None:
-        if perf is None:
-            return
-        if isinstance(perf, dict):
-            temp = perf.get("cache_temperature")
-            hit = perf.get("cache_hit_ratio")
-        else:
-            temp = getattr(perf, "cache_temperature", None)
-            hit = getattr(perf, "cache_hit_ratio", None)
-        if temp is None and hit is None:
+    def _record_query_performance(self, perf: object | None, billing: object | None = None) -> None:
+        temp = self._get_field(perf, "cache_temperature")
+        hit = self._get_field(perf, "cache_hit_ratio")
+        server_ms = self._get_field(perf, "server_total_ms")
+        exec_ms = self._get_field(perf, "query_execution_ms")
+        billed_bytes = self._get_field(billing, "billable_logical_bytes_queried")
+        if temp is None and hit is None and server_ms is None and exec_ms is None and billed_bytes is None:
             return
         state = getattr(self, "_cache_telemetry", None)
         if state is None:
@@ -284,7 +318,7 @@ class TurboPuffer(VectorDB):
         if isinstance(temp, str) and temp:
             counts = state["cache_temperature_counts"]
             counts[temp] = counts.get(temp, 0) + 1
-        if isinstance(hit, int | float) and not isinstance(hit, bool):
+        if self._is_number(hit):
             val = float(hit)
             state["cache_hit_ratio_sum"] += val
             state["cache_hit_ratio_count"] += 1
@@ -292,6 +326,13 @@ class TurboPuffer(VectorDB):
             cur_max = state["cache_hit_ratio_max"]
             state["cache_hit_ratio_min"] = val if cur_min is None else min(cur_min, val)
             state["cache_hit_ratio_max"] = val if cur_max is None else max(cur_max, val)
+        if self._is_number(server_ms) and len(state["server_total_ms"]) < MAX_TELEMETRY_LATENCY_SAMPLES:
+            state["server_total_ms"].append(float(server_ms))
+        if self._is_number(exec_ms) and len(state["query_execution_ms"]) < MAX_TELEMETRY_LATENCY_SAMPLES:
+            state["query_execution_ms"].append(float(exec_ms))
+        if self._is_number(billed_bytes):
+            state["billable_logical_bytes_queried"] += int(billed_bytes)
+            state["billable_query_count"] += 1
 
     def collect_search_telemetry(self) -> dict | None:
         state = getattr(self, "_cache_telemetry", None)
@@ -304,6 +345,10 @@ class TurboPuffer(VectorDB):
             "cache_hit_ratio_count": state["cache_hit_ratio_count"],
             "cache_hit_ratio_min": state["cache_hit_ratio_min"],
             "cache_hit_ratio_max": state["cache_hit_ratio_max"],
+            "server_total_ms": list(state["server_total_ms"]),
+            "query_execution_ms": list(state["query_execution_ms"]),
+            "billable_logical_bytes_queried": state["billable_logical_bytes_queried"],
+            "billable_query_count": state["billable_query_count"],
         }
 
     @classmethod
@@ -314,6 +359,10 @@ class TurboPuffer(VectorDB):
         hit_count = 0
         hit_min: float | None = None
         hit_max: float | None = None
+        server_ms_all: list[float] = []
+        exec_ms_all: list[float] = []
+        billed_total = 0
+        billed_count = 0
         for sample in samples:
             if not sample:
                 continue
@@ -330,15 +379,14 @@ class TurboPuffer(VectorDB):
                     hit_min = float(s_min) if hit_min is None else min(hit_min, float(s_min))
                 if s_max is not None:
                     hit_max = float(s_max) if hit_max is None else max(hit_max, float(s_max))
+            server_ms_all.extend(sample.get("server_total_ms") or ())
+            exec_ms_all.extend(sample.get("query_execution_ms") or ())
+            billed_total += int(sample.get("billable_logical_bytes_queried", 0))
+            billed_count += int(sample.get("billable_query_count", 0))
         if total_queries == 0:
             return None
-        if len(temp_counts) == 1:
-            temperature: str | None = next(iter(temp_counts))
-        elif len(temp_counts) > 1:
-            temperature = "mixed"
-        else:
-            temperature = None
-        return {
+        temperature = next(iter(temp_counts)) if len(temp_counts) == 1 else ("mixed" if temp_counts else None)
+        merged: dict[str, Any] = {
             "cache_temperature": temperature,
             "cache_hit_ratio": round(hit_sum / hit_count, 6) if hit_count else None,
             "cache_hit_ratio_min": round(hit_min, 6) if hit_min is not None else None,
@@ -347,6 +395,14 @@ class TurboPuffer(VectorDB):
             "query_count": total_queries,
             "source": "measured_per_query",
         }
+        if server_ms_all:
+            merged["server_total_ms"] = cls._summarize_ms(server_ms_all)
+        if exec_ms_all:
+            merged["query_execution_ms"] = cls._summarize_ms(exec_ms_all)
+        if billed_count > 0:
+            merged["billable_logical_bytes_queried"] = billed_total
+            merged["billable_logical_bytes_per_query"] = round(billed_total / billed_count, 2)
+        return merged
 
     @classmethod
     def supports_full_text_search(cls) -> bool:
@@ -361,8 +417,12 @@ class TurboPuffer(VectorDB):
         self._ns_cache = {}
         self._lock = threading.Lock()
         self.ns = self.client.namespace(self.namespace)
+        self._cold_disable_cache_active = False
         self._apply_namespace_pinning()
-        yield
+        try:
+            yield
+        finally:
+            self._cold_disable_cache_active = False
 
     def supports_multitenant(self) -> bool:
         return True
@@ -752,13 +812,18 @@ class TurboPuffer(VectorDB):
             query_kwargs["vector_encoding"] = "base64"
         elif payload_profile == PayloadProfile.SCALAR_LABEL:
             query_kwargs["include_attributes"] = [self._scalar_payload_label_field]
+        extra_body: dict[str, Any] = {}
         if self.db_case_config.probes is not None:
             n = self.db_case_config.probes
-            query_kwargs["extra_body"] = {"__debug_settings": {"probes_min": n, "probes_max": n}}
+            extra_body["__debug_settings"] = {"probes_min": n, "probes_max": n}
+        if getattr(self, "_cold_disable_cache_active", False):
+            extra_body["disable_cache"] = True
+        if extra_body:
+            query_kwargs["extra_body"] = extra_body
 
         raw = self._namespace_for_tenant(tenant).with_raw_response.query(**query_kwargs)
         body = orjson.loads(raw.http_response.content)
-        self._record_query_performance(body.get("performance"))
+        self._record_query_performance(body.get("performance"), body.get("billing"))
         rows = body.get("rows")
         return [int(row["id"]) for row in rows] if rows else []
 
@@ -786,7 +851,7 @@ class TurboPuffer(VectorDB):
         if payload_profile == PayloadProfile.TEXT:
             query_kwargs["include_attributes"] = [self._text_field]
         res = self.ns.query(**query_kwargs)
-        self._record_query_performance(getattr(res, "performance", None))
+        self._record_query_performance(getattr(res, "performance", None), getattr(res, "billing", None))
         rows = getattr(res, "rows", None) or []
         return [str(row.id) for row in rows if getattr(row, "id", None) is not None]
 

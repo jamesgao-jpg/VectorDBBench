@@ -888,3 +888,33 @@ def test_serial_search_runner_captures_turbopuffer_cache_telemetry() -> None:
         "query_count": 1,
         "source": "measured_per_query",
     }
+
+
+def test_turbopuffer_cli_accepts_cold_disable_cache(monkeypatch: MonkeyPatch) -> None:
+    captured = {}
+
+    def fake_run(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(turbopuffer_cli, "run", fake_run)
+
+    result = CliRunner().invoke(
+        turbopuffer_cli.TurboPuffer,
+        [
+            "--skip-drop-old",
+            "--skip-load",
+            "--case-type",
+            "CloudColdLatencyCase",
+            "--api-key",
+            "secret",
+            "--region",
+            "aws-us-west-2",
+            "--namespace",
+            "rebench2612_laion100m_st",
+            "--cold-disable-cache",
+            "--dry-run",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert captured["db_case_config"].cold_disable_cache is True

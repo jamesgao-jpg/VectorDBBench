@@ -419,6 +419,12 @@ class VectorDB(ABC):
         """
         raise NotImplementedError
 
+    def prepare_cold_pass(self) -> None:  # noqa: B027
+        """Prepare the database client before the cold pass of ColdWarmSearchRunner."""
+
+    def prepare_warm_pass(self) -> None:  # noqa: B027
+        """Prepare the database client before the warm pass of ColdWarmSearchRunner."""
+
     def reset_search_telemetry(self) -> None:  # noqa: B027
         """Reset any per-worker search telemetry collected during a search stage."""
 

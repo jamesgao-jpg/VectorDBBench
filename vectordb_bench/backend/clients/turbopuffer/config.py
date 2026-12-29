@@ -49,6 +49,7 @@ class TurboPufferIndexConfig(BaseModel, DBCaseConfig):
     use_multi_ns_for_filter: bool = False
     time_wait_warmup: int = 60 * 1  # 1min
     disable_backpressure: bool = False
+    cold_disable_cache: bool = False
     multitenant_warmup_policy: TurboPufferMultitenantWarmupPolicy = TurboPufferMultitenantWarmupPolicy.NONE
 
     def parse_metric(self) -> str:

@@ -64,8 +64,10 @@ class ColdWarmSearchRunner:
     def _latency_stats(latencies: list[float]) -> dict[str, float]:
         return {
             "first_query_latency": round(float(latencies[0]), 4),
-            "p99_latency": round(float(np.percentile(latencies, 99)), 4),
+            "p50_latency": round(float(np.percentile(latencies, 50)), 4),
             "p95_latency": round(float(np.percentile(latencies, 95)), 4),
+            "p99_latency": round(float(np.percentile(latencies, 99)), 4),
+            "max_latency": round(float(max(latencies)), 4),
             "avg_latency": round(float(np.mean(latencies)), 4),
         }
 
@@ -81,12 +83,27 @@ class ColdWarmSearchRunner:
                 cold_stats["first_query_latency"],
                 warm_stats["first_query_latency"],
             ),
-            "p99_latency_ratio": self._safe_ratio(cold_stats["p99_latency"], warm_stats["p99_latency"]),
+            "p50_latency_ratio": self._safe_ratio(cold_stats["p50_latency"], warm_stats["p50_latency"]),
             "p95_latency_ratio": self._safe_ratio(cold_stats["p95_latency"], warm_stats["p95_latency"]),
+            "p99_latency_ratio": self._safe_ratio(cold_stats["p99_latency"], warm_stats["p99_latency"]),
+            "max_latency_ratio": self._safe_ratio(cold_stats["max_latency"], warm_stats["max_latency"]),
             "avg_latency_ratio": self._safe_ratio(cold_stats["avg_latency"], warm_stats["avg_latency"]),
         }
 
-    def _run_pass(self, pass_name: str) -> dict[str, float]:
+    def _collect_pass_telemetry(self) -> dict | None:
+        collect = getattr(self.db, "collect_search_telemetry", None)
+        if not callable(collect):
+            return None
+        sample = collect()
+        if not sample:
+            return None
+        merge = getattr(self.db, "merge_search_telemetry", None)
+        return merge([sample]) if callable(merge) else sample
+
+    def _run_pass(self, pass_name: str) -> tuple[dict[str, float], dict | None]:
+        reset = getattr(self.db, "reset_search_telemetry", None)
+        if callable(reset):
+            reset()
         latencies = []
         for emb in self.test_data:
             start = time.perf_counter()
@@ -97,24 +114,38 @@ class ColdWarmSearchRunner:
                 log.debug(f"{pass_name} search_count={len(latencies):3}, latest_latency={latencies[-1]}")
 
         stats = self._latency_stats(latencies)
+        telemetry = self._collect_pass_telemetry()
         log.info(
             f"{pass_name} search pass: "
             f"queries={len(latencies)}, "
             f"first_query_latency={stats['first_query_latency']}, "
+            f"p50={stats['p50_latency']}, "
             f"avg_latency={stats['avg_latency']}, "
+            f"p95={stats['p95_latency']}, "
             f"p99={stats['p99_latency']}, "
-            f"p95={stats['p95_latency']}"
+            f"max={stats['max_latency']}"
         )
-        return stats
+        return stats, telemetry
 
-    def run(self) -> dict[str, dict[str, float]]:
+    def run(self) -> dict[str, dict]:
         with self.db.init():
             self.db.prepare_filter(self.filters)
-            cold_stats = self._run_pass("cold")
-            warm_stats = self._run_pass("warm")
+            prepare_cold = getattr(self.db, "prepare_cold_pass", None)
+            if callable(prepare_cold):
+                prepare_cold()
+            cold_stats, cold_telemetry = self._run_pass("cold")
+            prepare_warm = getattr(self.db, "prepare_warm_pass", None)
+            if callable(prepare_warm):
+                prepare_warm()
+            warm_stats, warm_telemetry = self._run_pass("warm")
 
-        return {
+        result: dict[str, dict] = {
             "cold_stats": cold_stats,
             "warm_stats": warm_stats,
             "cold_warm_ratio": self._ratio_stats(cold_stats, warm_stats),
         }
+        if cold_telemetry is not None:
+            result["cold_telemetry"] = cold_telemetry
+        if warm_telemetry is not None:
+            result["warm_telemetry"] = warm_telemetry
+        return result

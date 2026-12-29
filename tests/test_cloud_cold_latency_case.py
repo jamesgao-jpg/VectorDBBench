@@ -253,20 +253,26 @@ def test_cold_warm_runner_computes_stats_and_ratios(monkeypatch: pytest.MonkeyPa
     assert result == {
         "cold_stats": {
             "first_query_latency": 0.2,
-            "p99_latency": 0.2,
+            "p50_latency": 0.2,
             "p95_latency": 0.2,
+            "p99_latency": 0.2,
+            "max_latency": 0.2,
             "avg_latency": 0.2,
         },
         "warm_stats": {
             "first_query_latency": 0.1,
-            "p99_latency": 0.1,
+            "p50_latency": 0.1,
             "p95_latency": 0.1,
+            "p99_latency": 0.1,
+            "max_latency": 0.1,
             "avg_latency": 0.1,
         },
         "cold_warm_ratio": {
             "first_query_latency_ratio": 2.0,
-            "p99_latency_ratio": 2.0,
+            "p50_latency_ratio": 2.0,
             "p95_latency_ratio": 2.0,
+            "p99_latency_ratio": 2.0,
+            "max_latency_ratio": 2.0,
             "avg_latency_ratio": 2.0,
         },
     }
@@ -530,3 +536,120 @@ def test_turbopuffer_cloud_cold_latency_does_not_warm_cache_before_cold_pass(
     assert len(events) == 2
     assert events[0][1]["consistency"] == {"level": "eventual"}
     assert isinstance(events[0][1]["rank_by"][2], str)
+    assert "extra_body" not in events[0][1]
+    assert "cold_telemetry" not in stats
+    assert "warm_telemetry" not in stats
+
+
+def test_turbopuffer_cloud_cold_latency_with_cold_disable_cache(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from types import SimpleNamespace
+
+    from vectordb_bench.backend.clients.api import MetricType
+    from vectordb_bench.backend.clients.turbopuffer import turbopuffer as turbopuffer_module
+    from vectordb_bench.backend.clients.turbopuffer.config import TurboPufferIndexConfig
+    from vectordb_bench.backend.clients.turbopuffer.turbopuffer import TurboPuffer
+
+    events = []
+    warm_responses = iter(
+        [
+            SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted"),
+            SimpleNamespace(status="ACCEPTED", message="cache is already warming"),
+            SimpleNamespace(status="ACCEPTED", message="cache warm hint accepted"),
+        ]
+    )
+
+    class FakeNamespace:
+        def __init__(self):
+            self.with_raw_response = SimpleNamespace(query=self._raw_query)
+
+        def hint_cache_warm(self):
+            resp = next(warm_responses)
+            events.append(("hint_cache_warm", resp.message))
+            return resp
+
+        def _raw_query(self, **kwargs):
+            events.append(("query", kwargs))
+            is_cold = (kwargs.get("extra_body") or {}).get("disable_cache") is True
+            payload = {
+                "rows": [{"id": 1}],
+                "performance": {
+                    "cache_temperature": "cold" if is_cold else "hot",
+                    "cache_hit_ratio": 0.0 if is_cold else 1.0,
+                    "server_total_ms": 500.0 if is_cold else 10.0,
+                    "query_execution_ms": 480.0 if is_cold else 8.0,
+                },
+                "billing": {
+                    "billable_logical_bytes_queried": 1000,
+                },
+            }
+            return SimpleNamespace(http_response=SimpleNamespace(content=json.dumps(payload).encode()))
+
+    fake_ns = FakeNamespace()
+    monkeypatch.setattr(
+        TurboPuffer,
+        "_create_client",
+        lambda self: SimpleNamespace(namespace=lambda _name: fake_ns),
+    )
+    monkeypatch.setattr(turbopuffer_module.time, "sleep", lambda _seconds: None)
+
+    db = TurboPuffer(
+        dim=2,
+        db_config={"api_key": "secret", "region": "aws-us-west-2", "namespace": "laion100m_bulk"},
+        db_case_config=TurboPufferIndexConfig(
+            metric_type=MetricType.L2,
+            probes=96,
+            cold_disable_cache=True,
+        ),
+        drop_old=False,
+    )
+    perf_values = iter([0.0, 0.6, 0.6, 1.0, 1.0, 1.02, 1.02, 1.04])
+    monkeypatch.setattr("vectordb_bench.backend.runner.cold_warm_runner.time.perf_counter", lambda: next(perf_values))
+
+    runner = ColdWarmSearchRunner(
+        db=db,
+        test_data=[[0.1, 0.2], [0.3, 0.4]],
+        k=100,
+        payload_profile=PayloadProfile.IDS_ONLY,
+        query_count=2,
+    )
+    stats = runner.run()
+
+    assert [e[0] for e in events] == [
+        "query",
+        "query",
+        "hint_cache_warm",
+        "hint_cache_warm",
+        "hint_cache_warm",
+        "query",
+        "query",
+    ]
+    assert events[0][1]["extra_body"] == {
+        "__debug_settings": {"probes_min": 96, "probes_max": 96},
+        "disable_cache": True,
+    }
+    assert events[5][1]["extra_body"] == {
+        "__debug_settings": {"probes_min": 96, "probes_max": 96},
+    }
+    assert stats["cold_stats"]["p50_latency"] == 0.5
+    assert stats["cold_stats"]["max_latency"] == 0.6
+    assert stats["warm_stats"]["p50_latency"] == 0.02
+    assert stats["cold_warm_ratio"]["p50_latency_ratio"] == 25.0
+    assert stats["cold_telemetry"] == {
+        "cache_temperature": "cold",
+        "cache_hit_ratio": 0.0,
+        "cache_hit_ratio_min": 0.0,
+        "cache_hit_ratio_max": 0.0,
+        "cache_temperature_counts": {"cold": 2},
+        "query_count": 2,
+        "source": "measured_per_query",
+        "server_total_ms": {"first": 500.0, "p50": 500.0, "p95": 500.0, "p99": 500.0, "max": 500.0, "avg": 500.0},
+        "query_execution_ms": {"first": 480.0, "p50": 480.0, "p95": 480.0, "p99": 480.0, "max": 480.0, "avg": 480.0},
+        "billable_logical_bytes_queried": 2000,
+        "billable_logical_bytes_per_query": 1000.0,
+    }
+    assert stats["warm_telemetry"]["cache_temperature"] == "hot"
+    assert stats["warm_telemetry"]["cache_hit_ratio"] == 1.0
+    assert stats["warm_telemetry"]["server_total_ms"]["p50"] == 10.0
+    assert db._cold_disable_cache_active is False

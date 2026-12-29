@@ -162,6 +162,19 @@ class TurboPufferTypedDict(TypedDict):
             help="Stored vector element type. f16 halves storage; the wire format stays f32.",
         ),
     ]
+    cold_disable_cache: Annotated[
+        bool,
+        click.option(
+            "--cold-disable-cache/--no-cold-disable-cache",
+            type=bool,
+            default=False,
+            show_default=True,
+            help=(
+                "For CloudColdLatencyCase, bypass cache on the cold pass (disable_cache=true) "
+                "and warm cache before the warm pass"
+            ),
+        ),
+    ]
     multitenant_warmup_policy: Annotated[
         str,
         click.option(
@@ -260,6 +273,7 @@ def TurboPuffer(**parameters: Unpack[TurboPufferIndexTypedDict]):
             probes=parameters["probes"],
             vector_type=parameters["vector_type"].lower(),
             disable_backpressure=parameters["disable_backpressure"],
+            cold_disable_cache=parameters["cold_disable_cache"],
             multitenant_warmup_policy=TurboPufferMultitenantWarmupPolicy(parameters["multitenant_warmup_policy"]),
         ),
         **parameters,
